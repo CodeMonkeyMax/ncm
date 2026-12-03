@@ -233,6 +233,48 @@ The owner approved a $15 cap for stage 4. The analysis file lists the uncertain 
 
 WMT14 judging at full scale agrees with the pilot. Calibrated false passes are near zero, the audited disagreement rate is small, and semantic pass-within-K grows with K. For a Phase 2 selector on WMT14, the realistic target is between the Jev-scored and judge-resolved curves: about 0.39 to 0.61 of pools at K=64, against about 0.04 to 0.14 for a single sample. A large uncertain share remains, so a selector that relies on Jev alone will miss many acceptable candidates.
 
+## Harder Sudoku on the Sudoku-hard checkpoint (P1.7)
+
+Pre-registration: `docs/superpowers/specs/2026-12-03-sudoku-harder-design.md`. Sets are built by `scripts/prepare_sudoku_extension.py`; each puzzle has exactly one solution. Results are **verified**: a candidate counts only if it equals the unique solution. No API spend.
+
+| Set | What changes | n | Greedy | K=64 oracle | Majority of 64 |
+|---|---|---|---|---|---|
+| ext30: Sudoku-extreme, 30-36 clues | source only | 200 | 98.5% (95.7-99.5) | not run (greedy > 95%) | - |
+| x25: released puzzles thinned to 25 clues | clues only | 172 | 43.0% (35.9-50.5) | 85.5% | 72.1% |
+| ext23: Sudoku-extreme, 23-27 clues | source and clues | 200 | 9.5% (6.2-14.4) | 19.0% | 16.5% |
+
+Greedy intervals are Wilson 95%.
+
+**Gain over greedy, with a paired bootstrap 95% interval (10,000 resamples):**
+
+| Set | K=4 | K=16 | K=64 |
+|---|---|---|---|
+| x25 | +12.2 [+5.2, +19.2] | +27.9 [+20.9, +34.9] | +42.4 [+34.9, +50.0] |
+| ext23 | +1.0 [-1.5, +4.0] | +5.5 [+2.5, +9.0] | +9.5 [+5.5, +13.5] |
+
+A single sample at T=2.1 is worse than greedy: 35.5% on x25 and 4.5% on ext23.
+
+**Same grids, 30 clues versus 25 clues (x25's 172 puzzles; 30-clue pool `p16-sudoku-hard-test200-k64-v1`):**
+
+| Clues | K=1 | K=4 | K=16 | K=64 |
+|---|---|---|---|---|
+| 30 | 80.2% | 93.6% | 97.7% | 99.4% |
+| 25 | 35.5% | 55.2% | 70.9% | 85.5% |
+
+### Findings
+
+- **A new source does not hurt.** At the training clue count the model solves 98.5% of Sudoku-extreme puzzles greedily.
+- **Fewer clues hurt sharply.** Removing 5 clues from the same grids cuts greedy from about 84% to 43%.
+- **Sampling recovers much of the loss.** On x25, the oracle at K=64 reaches 85.5%. Majority vote, which needs no verifier, reaches 72.1%. This is the largest pass-within-K gain in Phase 1 (+42 points).
+- **Far below the training range, sampling helps little.** At 23-27 clues, K=64 only doubles a low rate (9.5% to 19%).
+- Candidate diversity rises with difficulty: at K=64 a pool has 38 distinct grids on x25 and 59 on ext23.
+
+### Limits
+
+- One checkpoint and one sampling seed.
+- x25 drops 28 grids that could not be thinned to 25 clues with one solution; this may favour easier grids.
+- The Sudoku-extreme licence is not stated; we use it for evaluation only and do not redistribute it.
+
 ## XSum judges versus human labels (P1.4b)
 
 **Status:** Complete, 2026-12-03. Pre-registered in the [P1.4b design](../superpowers/specs/2026-12-03-xsum-human-labels-design.md) (commit `1cbd1ca`) before any judge call. Outputs: `runs/p14-xsum-human-v1/` (`analysis.json`, `posthoc-no-reference.json`).
