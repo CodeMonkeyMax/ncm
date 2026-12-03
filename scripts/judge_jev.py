@@ -28,9 +28,11 @@ from typesafe_sdk import (
 )
 
 from analyze_phase1 import write_json
-from judge_cache import JudgeCache, SpendCapReached, SpendMeter, jev_cost, spent_from_cache
+from judge_cache import (
+    JudgeCache, SpendCapReached, SpendMeter, jev_cost, spent_from_cache, stage_view, write_records,
+)
 from semantic_protocol import (
-    JEV_MODEL, QUESTION_IDS, _question_defs, jev_questions, jev_state, load_frozen_protocol,
+    JEV_MODEL, QUESTION_IDS, TASKS, _question_defs, jev_questions, jev_state, load_frozen_protocol,
     request_hash,
 )
 
@@ -240,13 +242,18 @@ def select_items(items: list[dict], limit: int | None) -> list[dict]:
     return [i for i in items if id(i) in chosen]
 
 
-def load_items(stage: str, tasks: list[str]) -> list[dict]:
+def load_items(stage: str, tasks: list[str], ids_only: bool = False) -> list[dict]:
+    """Judge items of a stage. ids_only: pilot sources are not decoded (empty strings);
+    enough for item ids, tasks, ranks and skip reasons."""
     if stage == "calibration":
         rows = [json.loads(line) for line in CALIBRATION_CASES.read_text(encoding="utf-8").splitlines()
                 if line.strip()]
         return [r for r in rows if r["task"] in tasks]
     from semantic_inputs import gpt2_decoder, load_judge_items, verify_frozen
-    decode = gpt2_decoder() if "xsum" in tasks else None
+    if ids_only:
+        decode = lambda token_ids: ""  # noqa: E731
+    else:
+        decode = gpt2_decoder() if "xsum" in tasks else None
     items: list[dict] = []
     for task in tasks:
         verify_frozen(PILOT_RUNS[task])
@@ -352,13 +359,24 @@ def main(argv=None) -> int:
         print(f"STOPPED: {exc}", file=sys.stderr)
         records = exc.records
         status = 3 if isinstance(exc, SpendCapReached) else 4
-    name = "records-split.jsonl" if args.split_questions else "records.jsonl"
-    tmp = out / (name + ".tmp")
-    tmp.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records), encoding="utf-8")
-    tmp.replace(out / name)
-    errors = sum(1 for r in records if r["error"])
-    print(f"wrote {len(records)} records ({errors} errors) spent_usd={meter.spent_usd:.6f}")
+    except BaseException:
+        _write_stage(args, out, cache)  # keep the stage view in step with what was billed
+        raise
+    print(f"this run: {len(records)} records ({sum(1 for r in records if r['error'])} errors)")
+    _write_stage(args, out, cache)
+    print(f"spent_usd={meter.spent_usd:.6f}")
     return status
+
+
+def _write_stage(args, out: Path, cache: JudgeCache) -> None:
+    """records.jsonl is the whole stage, rebuilt from the cache over the stage's full item
+    set (both tasks, no --limit), so a per-task or --limit run never shrinks it."""
+    stage = stage_view(cache, load_items(args.items, list(TASKS), ids_only=True), "jev",
+                       lambda i: request_hash("jev", i["task"]), _base_record)
+    name = "records-split.jsonl" if args.split_questions else "records.jsonl"
+    write_records(out / name, stage)
+    errors = sum(1 for r in stage if r["error"])
+    print(f"wrote {len(stage)} stage records ({errors} errors) to {out / name}")
 
 
 if __name__ == "__main__":

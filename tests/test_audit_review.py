@@ -242,6 +242,106 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(len(read_verdicts(self.out)), 2)
 
 
+class AuditCliTests(unittest.TestCase):
+    """audit_sample.main against a temp root (judge_jev.ROOT patched for the --out guard)."""
+
+    def setUp(self):
+        import judge_jev
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.records, self.lexical = population()
+        self.jev = self.root / "runs" / "p14-jev-pilot-t" / "records.jsonl"
+        self.write(self.jev, self.records)
+        self.proto = self.root / "proto.json"
+        self.proto.write_text(json.dumps({"high": HIGH, "low": LOW}), encoding="utf-8")
+        self.second = self.root / "runs" / "p14-second-audit-t" / "records.jsonl"
+        self.out = self.root / "runs" / "p14-audit-t"
+        saved = (judge_jev.ROOT, audit_sample.compute_lexical)
+        judge_jev.ROOT = self.root
+        audit_sample.compute_lexical = lambda *a, **k: dict(self.lexical)
+        self.addCleanup(lambda: (setattr(judge_jev, "ROOT", saved[0]),
+                                 setattr(audit_sample, "compute_lexical", saved[1])))
+
+    @staticmethod
+    def write(path, rows):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+    def run_cli(self, *extra):
+        import contextlib
+        import io
+        out, err = io.StringIO(), io.StringIO()
+        argv = ["--out", "runs/p14-audit-t", "--seed", "1", "--jev-records", str(self.jev),
+                "--second-records", str(self.second), "--protocol", str(self.proto), *extra]
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = audit_sample.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_sample_refuses_overwrite_without_force_and_stores_sha(self):
+        code, _, err = self.run_cli()
+        self.assertEqual(code, 0, err)
+        sample = (self.out / "sample.jsonl").read_text(encoding="utf-8")
+        summary = json.loads((self.out / "summary.json").read_text(encoding="utf-8"))
+        import hashlib
+        self.assertEqual(summary["jev_records_sha256"], hashlib.sha256(self.jev.read_bytes()).hexdigest())
+        code, _, err = self.run_cli("--seed", "2")
+        self.assertEqual(code, 2)
+        self.assertIn("already exists", err)
+        self.assertEqual((self.out / "sample.jsonl").read_text(encoding="utf-8"), sample)
+        code, _, err = self.run_cli("--seed", "2", "--force")
+        self.assertEqual(code, 0, err)
+
+    def test_sample_refuses_missing_expected_items_unless_allowed(self):
+        self.write(self.jev, self.records[1:])
+        code, _, err = self.run_cli()
+        self.assertEqual(code, 2)
+        self.assertIn("missing expected pilot items", err)
+        self.assertIn("'xsum': 1", err)
+        self.assertFalse((self.out / "sample.jsonl").exists())
+        self.assertEqual(self.run_cli("--allow-missing")[0], 0)
+
+    def second_records(self):
+        rows = [json.loads(l) for l in (self.out / "sample.jsonl").read_text(encoding="utf-8").splitlines()]
+        flip = {"pass": "fail", "fail": "pass"}
+        recs = []
+        for n, row in enumerate(rows):
+            jev = "fail" if row["stratum"] == "fail" else "pass"
+            recs.append({"item_id": row["item_id"], "task": row["task"], "error": None,
+                         "decision": flip[jev] if n % 3 == 0 else jev})
+        self.write(self.second, recs)
+
+    def test_queue_stdout_is_blind_and_report_goes_to_file(self):
+        self.assertEqual(self.run_cli()[0], 0)
+        self.second_records()
+        code, out, err = self.run_cli("--queue")
+        self.assertEqual(code, 0, err)
+        queue = json.loads((self.out / "queue.json").read_text(encoding="utf-8"))
+        self.assertTrue(queue)
+        printed = (out + err).lower()
+        for word in ("low_lexical", "other_pass", "stratum", "strata", "pass", "fail", "uncertain",
+                     "agree", "jev", "second", "weighted", "rate"):
+            self.assertNotIn(word, printed)
+        self.assertIn("xsum=", printed)
+        self.assertIn("wmt14=", printed)
+        report = json.loads((self.out / "queue-report.json").read_text(encoding="utf-8"))
+        self.assertEqual(sum(report["queued_per_task"].values()), len(queue))
+        self.assertEqual(sum(c["count"] for c in report["queued_by_task_stratum_direction"]), len(queue))
+        self.assertIn("weighted_rate", report["reweighted_disagreement"])
+
+    def test_queue_refuses_when_jev_records_changed(self):
+        self.assertEqual(self.run_cli()[0], 0)
+        self.second_records()
+        with self.jev.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(self.records[0]) + "\n")
+        code, _, err = self.run_cli("--queue")
+        self.assertEqual(code, 2)
+        self.assertIn("changed since the sample was drawn", err)
+        self.assertFalse((self.out / "queue.json").exists())
+        (self.out / "summary.json").unlink()
+        self.assertEqual(self.run_cli("--queue")[0], 2)
+
+
 class CliGuardTests(unittest.TestCase):
     def test_out_must_be_under_p14(self):
         self.assertEqual(audit_sample.main(["--out", "runs/p13-x", "--seed", "1"]), 2)

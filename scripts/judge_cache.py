@@ -128,6 +128,43 @@ class JudgeCache:
         return self._total_cost
 
 
+def stage_view(cache: JudgeCache, items, judge: str, hash_for, skip_record=None) -> list[dict]:
+    """The stage's records.jsonl rows: one per item of the stage's full item set, in item order.
+
+    Per item: the latest success under the current request hash (hash_for(item)), else the
+    latest error under it. If there is none, the latest record under another request hash
+    (success first), so that downstream request-hash checks see and refuse it rather than
+    treating the item as merely missing. Items with a skip_reason get skip_record(item) when
+    given. Items the cache has never seen are left out. A pure function of (items, cache)."""
+    others: dict[str, list[dict]] = {}
+    for item_id, j, rhash in cache.keys():
+        if j == judge:
+            others.setdefault(item_id, []).append(cache.latest(item_id, j, rhash))
+    rows = []
+    for item in items:
+        if item.get("skip_reason") and skip_record is not None:
+            rows.append(skip_record(item))
+            continue
+        current = hash_for(item)
+        record = cache.latest(item["item_id"], judge, current)
+        if record is None:
+            alt = [r for r in others.get(item["item_id"], []) if r["request_hash"] != current]
+            ok = [r for r in alt if r.get("error") is None]
+            record = (ok or alt or [None])[-1]
+        if record is not None:
+            rows.append(record)
+    return rows
+
+
+def write_records(path, records) -> None:
+    """Atomically replace a records.jsonl view."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records), encoding="utf-8")
+    tmp.replace(path)
+
+
 def spent_from_cache(cache: JudgeCache) -> float:
     """Sum cost_usd over all records, errors included (they can be billed)."""
     return cache.total_cost

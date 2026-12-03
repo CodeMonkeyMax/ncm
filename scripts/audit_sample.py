@@ -9,16 +9,18 @@ text and no judge output. Local only: no network calls.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import random
 import statistics
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
 from analyze_phase1 import _per_candidate_metrics, write_json
 from judge_jev import PILOT_INPUT_IDS, PILOT_RUNS, ROOT, resolve_out
-from semantic_protocol import decide_jev
+from semantic_protocol import check_thresholds, decide_jev
 
 STRATA = ("low_lexical_pass", "other_pass", "fail")
 LEXICAL_KEY = {"xsum": "rougeL", "wmt14": "sentence_chrf"}
@@ -217,7 +219,33 @@ def _parse(argv):
     p.add_argument("--jev-records", default=str(DEFAULT_JEV_RECORDS))
     p.add_argument("--second-records", default=str(DEFAULT_SECOND_RECORDS))
     p.add_argument("--protocol", default=str(PROTOCOL_PATH))
+    p.add_argument("--force", action="store_true", help="redraw and overwrite an existing sample")
+    p.add_argument("--allow-missing", action="store_true",
+                   help="sample even if the Jev records miss expected pilot items")
     return p.parse_args(argv)
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def queue_report(queue: list[str], sample: list[dict], jev_by_id: dict, second: dict) -> dict:
+    """Breakdown of the queue by task, stratum and direction (which judge said pass).
+    Written to a file that is read only after the blind review; never printed."""
+    row_of = {r["item_id"]: r for r in sample}
+    cells: Counter = Counter()
+    for item_id in queue:
+        row = row_of[item_id]
+        cells[(row["task"], row["stratum"], f"jev_{_jev_decision(row, jev_by_id)}",
+               f"second_{_decision(second.get(item_id))}")] += 1
+    return {
+        "read_after_review": True,
+        "queued_per_task": dict(Counter(row_of[i]["task"] for i in queue)),
+        "queued_by_task_stratum_direction": [
+            {"task": t, "stratum": s, "jev": j, "second": d, "count": n}
+            for (t, s, j, d), n in sorted(cells.items())],
+        "reweighted_disagreement": reweighted_disagreement(sample, second),
+    }
 
 
 def main(argv=None) -> int:
@@ -230,18 +258,34 @@ def main(argv=None) -> int:
             return _fail(f"{label} not found: {path}")
     protocol = json.loads(Path(args.protocol).read_text(encoding="utf-8"))
     high, low = protocol["high"], protocol["low"]
-    jev_records = list(read_records(Path(args.jev_records)).values())
-    out.mkdir(parents=True, exist_ok=True)
+    try:
+        check_thresholds(high, low)
+    except ValueError as exc:
+        return _fail(f"{args.protocol}: {exc}")
+    jev_path = Path(args.jev_records)
+    jev_sha = _sha256(jev_path)
+    jev_records = list(read_records(jev_path).values())
     sample_path = out / "sample.jsonl"
+    summary_path = out / "summary.json"
     if not args.queue:
-        lexical = compute_lexical()
+        if sample_path.exists() and not args.force:
+            return _fail(f"{sample_path} already exists; refusing to overwrite the audit sample "
+                         "(pass --force to redraw it)")
+        lexical = compute_lexical()  # keys: every expected pilot item (inputs 0-24, all ranks)
+        have = {r["item_id"] for r in jev_records}
+        missing = Counter(item_id.split(":", 1)[0] for item_id in lexical if item_id not in have)
+        if missing and not args.allow_missing:
+            return _fail(f"Jev records are missing expected pilot items (per task: {dict(missing)}); "
+                         "finish the Jev pilot stage, or pass --allow-missing")
         sample = select_audit(jev_records, lexical, high, low, args.seed)
+        out.mkdir(parents=True, exist_ok=True)
         tmp = sample_path.with_suffix(".jsonl.tmp")
         tmp.write_text("".join(json.dumps(r) + "\n" for r in sample), encoding="utf-8")
         tmp.replace(sample_path)
         populations = stratum_populations(jev_records, lexical, high, low)
-        write_json(out / "summary.json", {"seed": args.seed, "sizes": [50, 25, 25],
-                                          "populations": populations, "sampled": len(sample)})
+        write_json(summary_path, {"seed": args.seed, "sizes": [50, 25, 25],
+                                  "populations": populations, "sampled": len(sample),
+                                  "jev_records": str(jev_path), "jev_records_sha256": jev_sha})
         print(f"wrote {len(sample)} rows to {sample_path}")
         print(json.dumps(populations, indent=2))
         return 0
@@ -249,14 +293,22 @@ def main(argv=None) -> int:
         return _fail(f"sample not found: {sample_path} (run without --queue first)")
     if not Path(args.second_records).exists():
         return _fail(f"second-judge records not found: {args.second_records}")
+    stored = (json.loads(summary_path.read_text(encoding="utf-8")).get("jev_records_sha256")
+              if summary_path.exists() else None)
+    if stored != jev_sha:
+        return _fail(f"the Jev records changed since the sample was drawn (sha256 {jev_sha} vs "
+                     f"stored {stored} in {summary_path}); refusing to build the queue")
     sample = [json.loads(l) for l in sample_path.read_text(encoding="utf-8").splitlines() if l.strip()]
     second = read_records(Path(args.second_records))
     jev_by_id = {r["item_id"]: _confident(r, high, low) for r in jev_records}
     queue = build_review_queue(sample, jev_by_id, second, cap=args.cap, seed=args.seed)
     write_json(out / "queue.json", queue)
-    report = reweighted_disagreement(sample, second)
-    print(f"wrote {len(queue)} item ids to {out / 'queue.json'}")
-    print(json.dumps(report, indent=2))
+    report = queue_report(queue, sample, jev_by_id, second)
+    write_json(out / "queue-report.json", report)
+    # Blind review: stdout shows only counts per task, nothing about strata or verdicts.
+    print(f"queued {len(queue)} items for review: "
+          + ", ".join(f"{t}={n}" for t, n in sorted(report["queued_per_task"].items())))
+    print("details are in queue-report.json; read it after the review")
     return 0
 
 

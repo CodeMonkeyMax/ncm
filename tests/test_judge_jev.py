@@ -501,6 +501,92 @@ class FreezeGuardCliTest(unittest.TestCase):
         self.assertNotIn("freeze guard", err)
 
 
+def read_records(path):
+    return [json.loads(l) for l in Path(path).read_text(encoding="utf-8").splitlines() if l.strip()]
+
+
+class MainTest(unittest.TestCase):
+    """judge_jev.main end to end with fakes: --out, --limit, --split-questions, dry-run, stage view."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.cases = [item(n, task=t, item_id=f"{t}:calib:{n}:{k}:{f}", kind=k, fault_type=f,
+                           dedupe_key=None)
+                      for t in ("xsum", "wmt14") for n in range(2)
+                      for k, f in (("known_wrong", "negation_flip"), ("known_right", "identity"))]
+        self.out = self.root / "runs" / "p14-jev-cal-t"
+
+    def jev(self, *extra, client=None, dry=False):
+        argv = ["--items", "calibration", "--out", "runs/p14-jev-cal-t", "--cap-usd", "1", *extra]
+        if dry:
+            argv.append("--dry-run")
+        with JevPatched(self.root, client=client, calibration=self.cases):
+            return run_jev(argv)
+
+    def test_dry_run_prints_summary_and_lists_limited_items_without_writing(self):
+        code, out, err = self.jev("--task", "both", "--limit", "2", dry=True)
+        self.assertEqual(code, 0, err)
+        self.assertIn("items=2 skipped=0 unique_texts=2 cached=0 to_send=2", out)
+        listed = [l for l in out.splitlines() if l.strip().startswith("item ")]
+        self.assertEqual(sorted(l.split()[2] for l in listed), ["task=wmt14", "task=xsum"])
+        self.assertFalse(self.out.exists())
+
+    def test_positive_out_writes_cache_payloads_and_stage_records(self):
+        fake = FakeClient(model=JEV_MODEL)
+        code, out, err = self.jev("--task", "both", client=fake)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(fake.calls, 8)
+        self.assertTrue((self.out / "cache.jsonl").is_file())
+        self.assertEqual(len(list((self.out / "payloads").iterdir())), 8)
+        recs = read_records(self.out / "records.jsonl")
+        self.assertEqual([r["item_id"] for r in recs], [c["item_id"] for c in self.cases])
+
+    def test_per_task_and_limit_runs_never_shrink_the_stage_view(self):
+        fake = FakeClient(model=JEV_MODEL)
+        self.assertEqual(self.jev("--task", "xsum", client=fake)[0], 0)
+        self.assertEqual(len(read_records(self.out / "records.jsonl")), 4)
+        self.assertEqual(self.jev("--task", "wmt14", "--limit", "1", client=fake)[0], 0)
+        recs = read_records(self.out / "records.jsonl")
+        self.assertEqual([r["task"] for r in recs], ["xsum"] * 4 + ["wmt14"])
+        self.assertEqual(self.jev("--task", "xsum", "--limit", "1", client=fake)[0], 0)
+        self.assertEqual(len(read_records(self.out / "records.jsonl")), 5)
+        self.assertEqual(fake.calls, 5)  # cached items were not resent
+
+    def test_stage_view_keeps_latest_success_over_error(self):
+        flaky = FakeClient(model=JEV_MODEL, fail=lambda n: TypeSafeAPIConnectionError("x") if n == 1 else None)
+        self.jev("--task", "xsum", "--limit", "1", client=flaky)
+        [rec] = read_records(self.out / "records.jsonl")
+        self.assertIsNotNone(rec["error"])
+        self.jev("--task", "xsum", "--limit", "1", client=flaky)
+        [rec] = read_records(self.out / "records.jsonl")
+        self.assertIsNone(rec["error"])
+
+    def test_split_questions_uses_its_own_cache_and_view(self):
+        fake = FakeClient(model=JEV_MODEL)
+        code, _, err = self.jev("--task", "wmt14", "--limit", "1", "--split-questions", client=fake)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(fake.calls, 3)
+        self.assertTrue((self.out / "cache-split.jsonl").is_file())
+        self.assertFalse((self.out / "cache.jsonl").exists())
+        [rec] = read_records(self.out / "records-split.jsonl")
+        self.assertTrue(rec["split_questions"])
+        self.assertFalse((self.out / "records.jsonl").exists())
+
+    def test_skipped_items_keep_skip_records_in_stage_view(self):
+        self.cases[0]["skip_reason"] = "generation_error"
+        fake = FakeClient(model=JEV_MODEL)
+        self.assertEqual(self.jev("--task", "wmt14", client=fake)[0], 0)
+        recs = read_records(self.out / "records.jsonl")
+        self.assertEqual(recs[0]["item_id"], self.cases[0]["item_id"])
+        self.assertEqual(recs[0]["skip_reason"], "generation_error")
+        self.assertEqual(len(recs), 5)
+
+    def test_limit_must_be_positive(self):
+        self.assertEqual(self.jev("--task", "both", "--limit", "0", dry=True)[0], 2)
+
+
 class CliTest(unittest.TestCase):
     def test_out_outside_p14_is_refused(self):
         for bad in ("runs/p13-x", "runs/p12-jev", "elsewhere/p14-x", "runs/other"):

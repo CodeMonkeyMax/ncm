@@ -44,6 +44,28 @@ class JudgeCacheTests(unittest.TestCase):
         self.assertEqual(reloaded.latest("a", "jev", "h")["decision"], "pass")
         self.assertEqual(reloaded.keys(), [("a", "jev", "h")])
 
+    def test_stage_view_covers_full_item_set_in_item_order(self):
+        from judge_cache import stage_view
+        items = [{"item_id": i, "task": "t", "skip_reason": None} for i in ("a", "b", "c", "d", "e")]
+        items[3]["skip_reason"] = "generation_error"
+        self.cache.put(rec("b", error="e1"))
+        self.cache.put(rec("b", error="e2"))                 # b: latest error
+        self.cache.put(rec("a", decision="pass"))
+        self.cache.put(rec("a", error="later"))              # a: success wins over a later error
+        self.cache.put(rec("c", h="old", decision="pass"))   # c: only an old-hash record
+        self.cache.put(rec("x", decision="pass"))            # not in the stage
+        self.cache.put(rec("a", judge="second", decision="fail"))
+        rows = stage_view(self.cache, items, "jev", lambda i: "h",
+                          skip_record=lambda i: {"item_id": i["item_id"], "skip_reason": i["skip_reason"]})
+        self.assertEqual([r["item_id"] for r in rows], ["a", "b", "c", "d"])  # e never seen
+        self.assertEqual(rows[0]["decision"], "pass")
+        self.assertEqual(rows[1]["error"], "e2")
+        self.assertEqual(rows[2]["request_hash"], "old")
+        self.assertEqual(rows[3]["skip_reason"], "generation_error")
+        self.assertEqual(rows, stage_view(JudgeCache(self.path), items, "jev", lambda i: "h",
+                                          skip_record=lambda i: {"item_id": i["item_id"],
+                                                                 "skip_reason": i["skip_reason"]}))
+
     def test_later_error_does_not_hide_success(self):
         self.cache.put(rec(decision="pass"))
         self.cache.put(rec(error="boom"))

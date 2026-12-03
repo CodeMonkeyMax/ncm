@@ -552,6 +552,25 @@ class ProbeTests(unittest.TestCase):
             self.assertIn("max_output_tokens=4000", out)
             self.assertNotIn("source 0", out)  # ids and sizes only, no text
 
+    def test_limit_run_never_shrinks_the_stage_view(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = FakeClient(polls_before_end=0)
+            argv = ["--group", "calibration", "--out", "runs/p14-second-cal-t", "--cap-usd", "1",
+                    "--poll-seconds", "0"]
+            path = Path(tmp) / "runs" / "p14-second-cal-t" / "records.jsonl"
+
+            def ids():
+                return [json.loads(l)["item_id"] for l in path.read_text(encoding="utf-8").splitlines()]
+
+            with Patched(tmp, client):
+                self.assertEqual(run_main(argv + ["--limit", "2"])[0], 0)
+                self.assertEqual(len(ids()), 2)
+                self.assertEqual(run_main(argv)[0], 0)
+                self.assertEqual(ids(), [i["item_id"] for i in CALIB])
+                self.assertEqual(run_main(argv + ["--limit", "1"])[0], 0)
+                self.assertEqual(ids(), [i["item_id"] for i in CALIB])
+            self.assertEqual(sum(len(b) for b in client.messages.batches.created), len(CALIB))
+
     def test_protocol_flag_is_used(self):
         with tempfile.TemporaryDirectory() as tmp:
             with Patched(tmp, FakeClient()):

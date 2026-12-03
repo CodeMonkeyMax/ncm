@@ -19,7 +19,9 @@ from pathlib import Path
 from typing import Any
 
 from analyze_phase1 import write_json
-from judge_cache import JudgeCache, SpendCapReached, SpendMeter, second_cost, spent_from_cache
+from judge_cache import (
+    JudgeCache, SpendCapReached, SpendMeter, second_cost, spent_from_cache, stage_view, write_records,
+)
 from judge_jev import (
     BYTES_PER_TOKEN, EstimateExceeded, ROOT, _safe_name, load_items, resolve_out, select_items,
 )
@@ -506,8 +508,8 @@ def main(argv=None) -> int:
             items = select_uncertain(_read_jsonl(jev_path), protocol["high"], protocol["low"], lookup)
         else:
             items = resolve_rows(_read_jsonl(AUDIT_SAMPLE), lookup)
-    items = [i for i in items if not i.get("skip_reason")]
-    items = select_items(items, args.limit)
+    stage_items = [i for i in items if not i.get("skip_reason")]  # the stage's full item set
+    items = select_items(stage_items, args.limit)
     cache = JudgeCache(out / "cache.jsonl")
     meter = SpendMeter(cap_usd=args.cap_usd, spent_usd=spent_from_cache(cache))
 
@@ -533,14 +535,23 @@ def main(argv=None) -> int:
         print(f"STOPPED: {exc}", file=sys.stderr)
         records = exc.records
         status = {SpendCapReached: 3, EstimateExceeded: 4}.get(type(exc), 5)
-    tmp = out / "records.jsonl.tmp"
-    tmp.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records), encoding="utf-8")
-    tmp.replace(out / "records.jsonl")
-    errors = sum(1 for r in records if r["error"])
-    print(f"wrote {len(records)} records ({errors} errors) spent_usd={meter.spent_usd:.6f}")
+    except BaseException:
+        _write_stage(out, cache, stage_items)  # keep the stage view in step with what was billed
+        raise
+    print(f"this run: {len(records)} records ({sum(1 for r in records if r['error'])} errors)")
+    _write_stage(out, cache, stage_items)
+    print(f"spent_usd={meter.spent_usd:.6f}")
     if args.limit is not None:
         _print_probe(items, latest)
     return status
+
+
+def _write_stage(out: Path, cache: JudgeCache, stage_items: list[dict]) -> None:
+    """records.jsonl covers the group's full item set (no --limit), rebuilt from the cache."""
+    stage = stage_view(cache, stage_items, "second", lambda i: request_hash("second", i["task"]))
+    write_records(out / "records.jsonl", stage)
+    errors = sum(1 for r in stage if r["error"])
+    print(f"wrote {len(stage)} stage records ({errors} errors) to {out / 'records.jsonl'}")
 
 
 def _resolve_protocol(value: str | None) -> Path:
