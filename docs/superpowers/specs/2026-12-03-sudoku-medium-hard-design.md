@@ -1,6 +1,6 @@
 # Phase 1 Extension: Sudoku Medium and Hard (P1.6) — Design
 
-**Status:** Draft for owner approval, 2026-12-03. Checkpoints and puzzle data are downloaded and hashed. No generation has run.
+**Status:** Approved and run, 2026-12-03. Results are in the [Phase 1 report](../../results/phase1-report.md#sudoku-medium-and-hard-p16).
 
 ## 1. Why
 

@@ -8,6 +8,8 @@ The sampler produced one nested K=64 candidate pool for each of the first 200 of
 
 Reference-scored oracle gains are large for XSum and WMT14, but they describe candidate availability, not a practical selection result. The stochastic first candidate is substantially worse than the greedy baseline on WMT14 and Sudoku. Sudoku reaches 100% reference-oracle success at K=64, but its pool has a 91.8% duplicate fraction and gains only two examples over greedy. An independently approved Phase 2 selector experiment could be justified for XSum first, with WMT14 treated cautiously; Sudoku is a low-priority candidate-scaling target. No Phase 2 work is authorized by this report.
 
+**P1.6 update (2026-12-03):** Sudoku hard (greedy 84.5%) reaches 99.0% at Oracle@64, a gain of +14.5 points over greedy (95% CI 10.0 to 19.5). It is the first exactly-checked task in this project with measured candidate-scaling headroom. Medium greedy solves 97.5% and stops under the pre-set 95% rule. See [Sudoku medium and hard](#sudoku-medium-and-hard-p16).
+
 ## Frozen protocol and provenance
 
 - Sampling configurations were selected using only the separate development data documented in the [Phase 0/1 plan](../implementation-phases-0-1.md), then frozen before held-out stochastic generation.
@@ -120,6 +122,49 @@ These are reference-scored diagnostics only; no candidate was deployed or select
 There was one stochastic replicate. Bootstrap intervals quantify input-sample uncertainty for these fixed pools, not seed-to-seed variation. XSum's requested manual factuality audit was not performed, and Jev/semantic API scoring remains separately gated; lexical ROUGE must not be described as a factuality result. WMT14 oracle ranking is sentence-level chrF. Sudoku's synthetic 40-clue development set understated the held-out K=1 degradation and is not representative evidence for the released test set.
 
 K=256, extra replicates, semantic scoring, and a Phase 2 selector were not run. The available results justify proposing a separately approved Phase 2 selection study, prioritizing XSum and treating WMT14's lower K=1 BLEU as a constraint. Sudoku offers little measured incremental headroom over greedy at the current budget.
+
+## Sudoku medium and hard (P1.6)
+
+Design and the rules set in advance: [P1.6 design](../superpowers/specs/2026-12-03-sudoku-medium-hard-design.md). Checkpoints and puzzles come from the same pinned Hugging Face revisions as easy. The three levels share solution grids, and puzzle *i* is the same grid at every level, so difficulty is the only thing that changes. Results are **verified** by the deterministic Sudoku checker. No judge or API was used.
+
+**Greedy baselines, test puzzles 0-199.** Each was independently rescored, and the rescores matched the upstream scores exactly.
+
+| Level | Exact and valid | Cell accuracy | Run | Decision (sweep only if ≤ 95%) |
+|---|---:|---:|---|---|
+| easy | 198/200 (99.0%) | — | `p05-sudoku-n200-rtx3080-v1` | (swept earlier) |
+| medium | 195/200 (97.5%) | 99.91% | `p16-sudoku-medium-greedy-n200-v1` | stop: headroom-limited |
+| hard | 169/200 (84.5%) | 98.36% | `p16-sudoku-hard-greedy-n200-v1` | sweep |
+
+**Development set and calibration (hard).**
+- Released puzzles 1000-1049. None of the puzzles or their solution grids appears in test puzzles 0-199.
+- A rule fixed before sampling kept easy's setting: `temperature=2.1, top_k=0, top_p=0.95`. No alternative solved the required 3 extra dev puzzles at Oracle@4.
+- An exact repeat reproduced all 200 dev candidates.
+- Dev greedy solves 94%, against 84.5% on test, so the dev puzzles are easier than the test puzzles.
+
+**Held-out K=64 sweep, hard** (`p16-sudoku-hard-test200-k64-v1`).
+- 12,800 candidates, 0 errors.
+- 27.0 minutes of generation (0.126 s per candidate).
+- Paired bootstrap over input IDs: 5,000 resamples, seed 20261112.
+
+| K | Mean sampled exact rate | Oracle@K exact rate | Oracle gain vs. rank 0 (95% CI) | Oracle gain vs. greedy (95% CI) | Prompts beating greedy |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 78.0% | 78.0% | 0.0 | -6.5 (-12.0, -1.5) points | 4.0% |
+| 4 | 78.6% | 92.0% | 14.0 (9.5, 19.0) points | 7.5 (3.0, 12.0) points | 9.0% |
+| 16 | 78.7% | 96.5% | 18.5 (13.5, 24.0) points | 12.0 (8.0, 16.5) points | 12.0% |
+| 64 | 78.7% | **99.0%** | 21.0 (15.5, 26.5) points | **14.5 (10.0, 19.5) points** | 14.5% |
+
+**Findings**
+- **Headroom is shown.** The interval for Oracle@64 minus greedy excludes zero, so hard meets the pre-set headroom rule. Easy did not (+1.0, CI 0.0 to 2.5).
+- **Coverage.** Among the 31 puzzles greedy fails, 29 have at least one exact solution in the pool. No puzzle that greedy solves is lost.
+- **Where the correct candidates are.** In the 29 rescued pools, the number of exact candidates out of 64 ranges from 1 to 57, with a median of 15. Several rescued pools hold only 1 or 2 exact candidates.
+- **A single sample is worse than greedy.** The first stochastic candidate is 6.5 points below greedy. The mean clue preservation of sampled candidates is 95.9% at K=64.
+- **Duplicates.** At K=64, 81.8% of candidates are duplicates, with a mean of 11.65 unique grids per puzzle. Easy had 91.8% duplicates.
+- **A reference-free selector works here (post-hoc check, not pre-registered).** These are reference-oracle results. For Sudoku, though, a checker that does not use the reference can rule out any grid that breaks a row, column or box rule or changes a clue. All 200 test puzzles have exactly one solution, so any grid that passes this check is the correct one.
+  - At K=64, 4 candidates are valid grids that change a clue. The rule rejects them.
+  - No candidate is a valid, clue-keeping grid that is not the solution.
+  - The rule "pick any valid grid that keeps the clues" finds a correct grid in 198/200 pools, the same as the oracle.
+
+  This is a property of exactly-checkable puzzles. It is not evidence for natural-language tasks, where no such checker exists. A Phase 2 proposal should treat it as a sanity baseline, not a selector result.
 
 ## Semantic appendix: P1.4a pilot (inputs 0-24)
 
