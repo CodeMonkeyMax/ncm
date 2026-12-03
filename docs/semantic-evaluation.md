@@ -1,6 +1,6 @@
 # Semantic Correctness Evaluation (Jev)
 
-**Status:** Proposed; no implementation or API calls authorized
+**Status:** Pilot complete (2026-12-03): protocol frozen, stages 1-3 run on XSum and WMT14 inputs 0-24; results in the [Phase 1 report's semantic appendix](results/phase1-report.md#semantic-appendix-p14a-pilot-inputs-0-24). Stage 4 (all 200 inputs) is not authorized.
 **Scope:** Offline evaluation of Phase 1 candidate pools; potential Phase 2 verifier and later training signal
 **Related:** [Experiment plan](experiment-plan.md) · [Phases 0–1 implementation plan](implementation-phases-0-1.md)
 

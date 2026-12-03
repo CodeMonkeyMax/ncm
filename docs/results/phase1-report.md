@@ -120,3 +120,108 @@ These are reference-scored diagnostics only; no candidate was deployed or select
 There was one stochastic replicate. Bootstrap intervals quantify input-sample uncertainty for these fixed pools, not seed-to-seed variation. XSum's requested manual factuality audit was not performed, and Jev/semantic API scoring remains separately gated; lexical ROUGE must not be described as a factuality result. WMT14 oracle ranking is sentence-level chrF. Sudoku's synthetic 40-clue development set understated the held-out K=1 degradation and is not representative evidence for the released test set.
 
 K=256, extra replicates, semantic scoring, and a Phase 2 selector were not run. The available results justify proposing a separately approved Phase 2 selection study, prioritizing XSum and treating WMT14's lower K=1 BLEU as a constraint. Sudoku offers little measured incremental headroom over greedy at the current budget.
+
+## Semantic appendix: P1.4a pilot (inputs 0-24)
+
+**Status:** Stages 1-3 (calibration, pilot, second judge, owner review) are complete for XSum and WMT14 inputs 0-24, all 64 candidates each (3,200 items). The full 200-input run (stage 4) has not been run and needs a separate cap. Sudoku keeps its deterministic checker and is not part of this appendix.
+
+Labels in this section: **Jev-scored** (Jev's decision alone), **judge-resolved** (Jev, with Jev-uncertain items replaced by a confident second-judge decision), **owner-reviewed** (the owner's blind verdict). None of these is "verified". That word stays reserved for Sudoku's checker.
+
+### Protocol
+
+- Judges: Jev `jev-1.14.0` (TypeSafe) and a second judge, `claude-opus-5-5`, through the Message Batches API.
+- Frozen protocol: `configs/phase1/semantic-protocol.json`, `protocol_hash` `767ff5895192…`, frozen 2026-12-03T08:23:29Z in commit `8c24d65`, before any held-out scoring.
+- Decision rule: pass if `p_task_valid >= 0.8` and `p_material_error <= 0.2`. Fail if `p_task_valid <= 0.2` or `p_material_error >= 0.8`. Otherwise uncertain. Uncertain, errored and missing items never count as passes.
+- Thresholds: the owner chose (0.8, 0.2) over the rule's choice (0.6, 0.4). The 2% false-pass gate did not bind at any of the 16 grid pairs, so the rule's least-uncertain pair had no evidence behind it. The reason is recorded in the protocol.
+- XSum candidates are judged against the 512-token source prefix the model read.
+- Analysis: `runs/p14-semantic-analysis-v1/semantic-analysis.json`. Bootstrap: 5,000 input-level resamples, seed `20261112`, the same function as the main report. With 25 inputs, intervals are wide.
+
+### 1-4. Pass-within-K
+
+Lexical oracle is best-of-first-K ROUGE-L (XSum) or sentence chrF (WMT14), in points. The other columns are the share of the 25 input pools with at least one pass among the first K candidates, with 95% intervals.
+
+**WMT14**
+
+| K | Lexical oracle | Jev-scored | Judge-resolved | Reference-equivalent | Pools with an uncertain item |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 42.77 | 0.04 (0.00-0.12) | 0.08 (0.00-0.20) | 0.04 (0.00-0.12) | 0.20 |
+| 4 | 50.76 | 0.08 (0.00-0.20) | 0.20 (0.08-0.36) | 0.16 (0.04-0.32) | 0.40 |
+| 16 | 54.63 | 0.16 (0.04-0.32) | 0.40 (0.20-0.60) | 0.36 (0.16-0.56) | 0.72 |
+| 64 | 58.06 | 0.28 (0.12-0.48) | 0.40 (0.20-0.60) | 0.56 (0.36-0.76) | 0.88 |
+
+**XSum**
+
+| K | Lexical oracle | Jev-scored | Judge-resolved | Reference-equivalent | Pools with an uncertain item |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 25.12 | 0.00 | 0.00 | 0.00 | 0.00 |
+| 4 | 33.10 | 0.00 | 0.04 (0.00-0.12) | 0.00 | 0.08 |
+| 16 | 37.64 | 0.00 | 0.04 (0.00-0.12) | 0.00 | 0.12 |
+| 64 | 41.74 | 0.00 | 0.08 (0.00-0.20) | 0.00 | 0.44 |
+
+Jev decisions over the 1,600 candidates per task: WMT14 22 pass, 1,350 fail, 228 uncertain. XSum 0 pass, 1,566 fail, 34 uncertain. No errors or missing items. The second judge resolved 262 Jev-uncertain items: WMT14 48 pass, 172 fail, 8 uncertain; XSum 13 pass, 20 fail, 1 uncertain.
+
+The lexical-oracle column was checked independently: rescoring the raw candidate and reference files with `rouge_score` and `sacrebleu` reproduced every value exactly. XSum K=1 also matches the per-candidate ROUGE-L saved in Phase 1.
+
+**Reading the curves.** On WMT14, semantic pass-within-K grows with K, as the lexical oracle does, but from a much lower level. At K=64, about a quarter to a half of pools contain a candidate the judges accept. On XSum, the semantic curves are flat at or near zero while ROUGE-L rises by 16.6 points. Do not read this as "XSum candidates are all wrong". See the limitation below.
+
+### XSum task-validity limitation
+
+XSum references are often not fully supported by their source articles (spec §5.2). This pilot confirms it strongly. On the 50 calibration inputs, Jev passed the unmodified reference 16 times out of 50, and the second judge 21 times out of 50. Both judges therefore reject most gold summaries. Calibration measures false passes reliably, but it cannot measure false fails on XSum task validity, because there are no trusted known-right cases. A zero Jev-scored XSum curve is a property of the task and the judges, not evidence about NCM sampling. For WMT14 the judges passed the unmodified reference 43 out of 50 times (Jev) and 49 out of 50 (second judge).
+
+TypeSafe's documentation (checked 2026-12-02) says nothing about non-English input. WMT14 results rest only on this project's calibration and audit.
+
+### 5. Judge error
+
+Synthetic false passes on known-wrong cases at (0.8, 0.2):
+
+| Fault type | XSum n | Jev false passes | Second-judge false passes | WMT14 n | Jev false passes | Second-judge false passes |
+|---|---:|---:|---:|---:|---:|---:|
+| Borrowed sentence | 50 | 0 | 0 | 50 | 0 | 0 |
+| Entity swap | 40 | 0 | 0 | 32 | 0 | 0 |
+| Negation flip | 43 | 0 | 0 | 30 | 0 | 0 |
+| Number change | 4 | 0 | 0 | 23 | 0 | 0 |
+| Dropped clause | 5 | 1 | 1 | 13 | 0 | 0 |
+| **All** | 142 | 1 (0.7%) | 1 (0.7%) | 148 | 0 | 0 |
+
+Both judges passed the same XSum dropped-clause case (input 20), which is excluded from the gate. Number-change and dropped-clause counts on XSum are small, so their rates are weak.
+
+**Audit of confident Jev verdicts.** A stratified sample of 72 confident verdicts (seed `20261203`) was sent to the second judge. It disagreed on 2, both WMT14. The reweighted disagreement rate is 1.9% overall, 4.0% for WMT14 and 0% for XSum.
+
+**Owner review (owner-reviewed).** The owner reviewed both disagreements blind, seeing only source, reference and candidate:
+
+- `wmt14:test:17:candidate:2` (Jev pass, second judge fail): owner verdict **error**. "Per direction" is lost and the phrasing is unnatural. The owner agreed with the second judge.
+- `wmt14:test:18:candidate:39` (Jev fail, second judge pass): owner verdict **error**. The candidate says "two two radar sensors". The owner first answered "can't tell" and changed it after the duplicated word was pointed out. The note records the change. The owner agreed with Jev.
+
+Each judge was wrong once out of two disputed items. The adjusted confident-error estimate for WMT14 is therefore 2.0% for each judge. This counts only errors where the judges disagree, so it is a lower bound, and it rests on n=2.
+
+### 6. Threshold sensitivity
+
+Jev-scored pass-within-K at K=64 when one threshold moves one grid step:
+
+| (high, low) | WMT14 K=64 | Pools with uncertain | XSum K=64 | Pools with uncertain |
+|---|---:|---:|---:|---:|
+| (0.8, 0.2) frozen | 0.28 | 0.88 | 0.00 | 0.44 |
+| (0.7, 0.2) | 0.36 | 0.80 | 0.00 | 0.32 |
+| (0.9, 0.2) | 0.20 | 0.92 | 0.00 | 0.60 |
+| (0.8, 0.1) | 0.20 | 0.92 | 0.00 | 0.48 |
+| (0.8, 0.3) | 0.36 | 0.76 | 0.04 | 0.40 |
+
+At K=64 the WMT14 result moves by ±0.08 for a one-step change. Lower K values are less sensitive. XSum stays at or near zero at every neighbour.
+
+### 7. Spend
+
+| Stage | Judge | Requests | Input tokens | Output tokens | Mean latency | Cost (USD) |
+|---|---|---:|---:|---:|---:|---:|
+| Probes (3 runs) | both | 18 | 23,140 | 950 | — | 0.03 |
+| Calibration | Jev | 490 | 446,559 | — | 0.05 s | 0.02 |
+| Calibration | second | 490 | 808,254 | 106,933 | batch | 2.69 |
+| Pilot | Jev | 3,184 (+16 reused) | 2,946,182 | — | 0.05 s (p95 0.06 s) | 0.12 |
+| Uncertain resolution | second | 262 | 375,485 | 98,479 | batch | 1.74 |
+| Audit | second | 72 | 114,385 | 16,571 | batch | 0.39 |
+| **Total (analysis)** | | | | | | **4.99** |
+
+The analysis spend table omits two second-round probe runs (`p14-jev-probe-v2`, `p14-second-probe-v2`, $0.03 together), so the true project total is $5.01. Jev costs about $0.00004 per item and the second judge about $0.0066, roughly 170 times more. The owner approved a $15 cap for the second-judge pilot stage, and it used $2.13.
+
+### Decision
+
+The semantic pilot supports using judges on WMT14, with calibrated false passes near zero and a small audited disagreement rate. It does not support semantic claims on XSum under the current task definition. Before XSum semantic scoring can mean anything, it needs either a different correctness question (for example, supported by the source without reference to the gold summary, with the bar recalibrated) or trusted known-right cases. Scoring all 200 inputs (stage 4) needs a new cap. For WMT14 it would narrow the intervals above. For XSum it would repeat the same limitation.

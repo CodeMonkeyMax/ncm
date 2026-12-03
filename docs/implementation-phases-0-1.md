@@ -251,6 +251,8 @@ Target several independently seeded pools for uncertainty assessment when cost p
 
 ### P1.4a — Semantic correctness track (offline and approval-gated)
 
+**Implementation status (2026-12-03):** Pilot complete for XSum and WMT14 inputs 0-24 under the frozen protocol (`configs/phase1/semantic-protocol.json`); see the [semantic appendix](results/phase1-report.md#semantic-appendix-p14a-pilot-inputs-0-24). WMT14 judging is usable; XSum semantic scoring is not meaningful under the current task question because both judges reject most gold references. The full-pool run (step 3) awaits a separate spend cap. Total API spend so far: $5.01.
+
 Follow [the Jev protocol](semantic-evaluation.md) on saved candidate pools. Keep the NCM checkpoint, stochastic generation, and existing conventional metrics unchanged.
 
 1. Label development examples independently for reference equivalence, task correctness and material errors, including valid paraphrases, missing information, negation, entities and number changes. Calibrate Jev's probabilistic Noul answers and freeze the resolved judge version, rubrics, thresholds and uncertain/review policy **before** held-out scoring.
