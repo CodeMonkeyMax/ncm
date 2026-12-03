@@ -10,9 +10,9 @@ import httpx2
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from typesafe_sdk import TypeSafeAPIConnectionError, TypeSafeAPIError, TypeSafeAuthenticationError
 
-from judge_cache import JudgeCache, SpendCapReached, SpendMeter
+from judge_cache import JudgeCache, SpendCapReached, SpendMeter, spent_from_cache
 import judge_jev
-from judge_jev import estimate_cost, score_with_jev, select_items
+from judge_jev import EstimateExceeded, estimate_cost, score_with_jev, select_items
 from semantic_protocol import JEV_MODEL, request_hash
 
 
@@ -25,12 +25,14 @@ def item(n, task="xsum", **extra):
 
 
 class FakeClient:
-    def __init__(self, tokens=1000, fail=None, model="jev-1.14.0-resolved"):
+    def __init__(self, tokens=100, fail=None, model="jev-1.14.0-resolved", models=None, noul=None):
         self.calls = 0
         self.kwargs = []
         self.tokens = tokens
         self.fail = fail  # callable(call_number) -> exception or None
         self.model = model
+        self.models = models  # per-call model names
+        self.noul = noul  # override answer value
 
     def system_one(self, *, state, questions, model=None):
         self.calls += 1
@@ -40,8 +42,10 @@ class FakeClient:
             if exc:
                 raise exc
         values = {"equivalent": 0.9, "task_valid": 0.8, "material_error": 0.1}
-        answers = {q: SimpleNamespace(noul=values[q]) for q in questions}
-        return SimpleNamespace(model=self.model, answers=answers,
+        answers = {q: SimpleNamespace(noul=values[q] if self.noul is None else self.noul[0])
+                   for q in questions}
+        model = self.models[self.calls - 1] if self.models else self.model
+        return SimpleNamespace(model=model, answers=answers,
                                usage=SimpleNamespace(input_tokens=self.tokens),
                                request_id=f"req{self.calls}")
 
@@ -65,8 +69,8 @@ class ScorerTest(unittest.TestCase):
         self.assertEqual((rec["p_equivalent"], rec["p_task_valid"], rec["p_material_error"]), (0.9, 0.8, 0.1))
         self.assertEqual(rec["judge"], "jev")
         self.assertEqual(rec["request_hash"], request_hash("jev", "xsum"))
-        self.assertEqual(rec["input_tokens"], 1000)
-        self.assertAlmostEqual(rec["cost_usd"], 1000 * 0.042 / 1e6)
+        self.assertEqual(rec["input_tokens"], 100)
+        self.assertAlmostEqual(rec["cost_usd"], 100 * 0.042 / 1e6)
         self.assertEqual(rec["request_id"], "req1")
         self.assertIsNone(rec["error"])
         self.assertIsNone(rec["reused_from"])
@@ -161,12 +165,95 @@ class ScorerTest(unittest.TestCase):
     def test_cap_midway_keeps_earlier_records(self):
         fake = FakeClient()
         one = estimate_cost(item(1))
-        meter = SpendMeter(cap_usd=one * 1.5)
+        actual = 100 * 0.042 / 1e6
+        self.assertLess(actual, one)
+        # Cap lets the first call start, and the first call does not use it up
+        # (spent < cap after it), but the second call's worst case no longer fits.
+        meter = SpendMeter(cap_usd=one + actual / 2)
         with self.assertRaises(SpendCapReached) as ctx:
             score_with_jev([item(1), item(2)], fake, self.cache, meter)
         self.assertEqual(fake.calls, 1)
+        self.assertLess(meter.spent_usd, meter.cap_usd)
         self.assertEqual([r["item_id"] for r in ctx.exception.records], ["c1"])
         self.assertIsNotNone(self.cache.get("c1", "jev", request_hash("jev", "xsum")))
+
+    def test_actual_cost_above_estimate_halts_run(self):
+        fake = FakeClient(tokens=1_000_000)
+        with self.assertRaises(EstimateExceeded) as ctx:
+            self.run_score([item(1), item(2)], fake)
+        self.assertEqual(fake.calls, 1)
+        self.assertEqual([r["item_id"] for r in ctx.exception.records], ["c1"])
+        self.assertIsNotNone(self.cache.get("c1", "jev", request_hash("jev", "xsum")))
+        self.assertAlmostEqual(self.meter.spent_usd, 1_000_000 * 0.042 / 1e6)
+
+    def test_normal_cost_stays_below_estimate(self):
+        [rec] = self.run_score([item(1)], FakeClient())
+        self.assertLess(rec["cost_usd"], estimate_cost(item(1)))
+
+    def test_split_partial_failure_bills_completed_calls(self):
+        fake = FakeClient(fail=lambda n: TypeSafeAPIConnectionError("x") if n == 2 else None)
+        [rec] = self.run_score([item(1)], fake, split_questions=True)
+        self.assertIsNotNone(rec["error"])
+        self.assertAlmostEqual(rec["cost_usd"], 100 * 0.042 / 1e6)
+        self.assertEqual(rec["input_tokens"], 100)
+        self.assertAlmostEqual(self.meter.spent_usd, rec["cost_usd"])
+        self.assertAlmostEqual(spent_from_cache(JudgeCache(self.dir / "cache.jsonl")), rec["cost_usd"])
+
+    def test_malformed_response_is_billed(self):
+        class Bad(FakeClient):
+            def system_one(self, **kw):
+                r = super().system_one(**kw)
+                del r.answers["task_valid"]
+                return r
+        fake = Bad()
+        [rec] = self.run_score([item(1)], fake)
+        self.assertIn("malformed", rec["error"])
+        self.assertAlmostEqual(rec["cost_usd"], 100 * 0.042 / 1e6)
+        self.assertAlmostEqual(self.meter.spent_usd, rec["cost_usd"])
+        self.assertIsNone(rec["p_task_valid"])
+
+    def test_malformed_with_unknown_usage_charges_estimate(self):
+        class NoUsage(FakeClient):
+            def system_one(self, **kw):
+                r = super().system_one(**kw)
+                r.usage = SimpleNamespace(input_tokens=None)
+                r.answers = {}
+                return r
+        [rec] = self.run_score([item(1)], NoUsage())
+        self.assertIn("malformed", rec["error"])
+        self.assertAlmostEqual(rec["cost_usd"], estimate_cost(item(1)))
+        self.assertAlmostEqual(self.meter.spent_usd, estimate_cost(item(1)))
+
+    def test_none_noul_is_malformed_not_crash(self):
+        fake = FakeClient(noul=[None])
+        [rec] = self.run_score([item(1)], fake)
+        self.assertIn("malformed", rec["error"])
+        self.assertGreater(rec["cost_usd"], 0)
+        self.assertEqual(len(self.cache.errors()), 1)
+
+    def test_error_record_carries_request_id(self):
+        exc = TypeSafeAPIError(500, "bad", httpx2.Headers({"x-typesafe-request-id": "req-abc"}))
+        fake = FakeClient(fail=lambda n: exc)
+        [rec] = self.run_score([item(1)], fake)
+        self.assertEqual(rec["request_id"], "req-abc")
+
+    def test_split_model_disagreement_is_an_error(self):
+        fake = FakeClient(models=["m1", "m1", "m2"])
+        [rec] = self.run_score([item(1)], fake, split_questions=True)
+        self.assertIn("differs", rec["error"])
+        self.assertEqual(rec["resolved_models"], ["m1", "m1", "m2"])
+        self.assertIsNone(self.cache.get("c1", "jev", request_hash("jev", "xsum")))
+        fake2 = FakeClient(models=["m1"] * 3)
+        [ok] = score_with_jev([item(2)], fake2, self.cache, self.meter, split_questions=True)
+        self.assertIsNone(ok["error"])
+        self.assertEqual(ok["resolved_models"], ["m1"] * 3)
+
+    def test_payload_names_do_not_collide(self):
+        fake = FakeClient()
+        pdir = self.dir / "payloads"
+        a, b = self.run_score([item(1, item_id="a:b"), item(2, item_id="a_b")], fake, payload_dir=pdir)
+        self.assertNotEqual(a["payload_path"], b["payload_path"])
+        self.assertEqual(len(list(pdir.iterdir())), 2)
 
     def test_resumed_spend_counts_against_cap(self):
         fake = FakeClient()
@@ -197,7 +284,7 @@ class ScorerTest(unittest.TestCase):
         self.assertEqual(fake.calls, 3)
         self.assertTrue(all(len(k["questions"]) == 1 for k in fake.kwargs))
         self.assertEqual(rec["p_equivalent"], 0.9)
-        self.assertEqual(rec["input_tokens"], 3000)
+        self.assertEqual(rec["input_tokens"], 300)
 
     def test_select_items_limit_round_robins_groups(self):
         items = [item(i, kind="known_wrong") for i in range(5)] + \
@@ -214,6 +301,14 @@ class CliTest(unittest.TestCase):
             rc = judge_jev.main(["--items", "calibration", "--task", "xsum", "--out", bad,
                                  "--cap-usd", "1", "--dry-run"])
             self.assertEqual(rc, 2, bad)
+
+    def test_resolve_out(self):
+        ok = judge_jev.resolve_out("runs/p14-jev-x")
+        self.assertEqual(ok, (judge_jev.ROOT / "runs" / "p14-jev-x").resolve())
+        self.assertIsNotNone(judge_jev.resolve_out(str(judge_jev.ROOT / "runs" / "p14-a" / "sub")))
+        outside = Path(tempfile.gettempdir()) / "runs" / "p14-x"
+        self.assertIsNone(judge_jev.resolve_out(str(outside)))
+        self.assertIsNone(judge_jev.resolve_out("runs/p14-x/../p13-y"))
 
 
 if __name__ == "__main__":

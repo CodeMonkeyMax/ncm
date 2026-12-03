@@ -7,6 +7,7 @@ Calls are cached (append-only) and bounded by a spend cap.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -53,7 +54,9 @@ def estimate_cost(item: dict[str, Any], split_questions: bool = False) -> float:
 
 
 def _safe_name(item_id: str) -> str:
-    return re.sub(r"[^A-Za-z0-9._-]", "_", item_id)
+    """Filesystem-safe and collision-free: readable stem plus a short hash of the id."""
+    stem = re.sub(r"[^A-Za-z0-9._-]", "_", item_id)[:100]
+    return f"{stem}-{hashlib.sha256(item_id.encode('utf-8')).hexdigest()[:8]}"
 
 
 def _base_record(item: dict[str, Any]) -> dict[str, Any]:
@@ -68,19 +71,42 @@ def _base_record(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _call(client, item: dict[str, Any], split_questions: bool):
-    """Return (resolved_model, probs, tokens, request_ids). Raises on API errors."""
+class MalformedResponse(Exception):
+    pass
+
+
+class EstimateExceeded(RuntimeError):
+    """Actual cost of a call exceeded the estimate used for the cap check."""
+
+
+def _call(client, item: dict[str, Any], split_questions: bool, acc: dict):
+    """Send the request(s); fill `acc` as calls complete so a failure keeps what was billed.
+
+    acc: tokens (known input tokens), unknown_calls (answered but usage unknown),
+    ids, models. Returns probs. Raises API errors or MalformedResponse.
+    """
     state, questions = jev_state(item), jev_questions(item["task"])
     groups = [{q: questions[q]} for q in QUESTION_IDS] if split_questions else [questions]
-    probs, tokens, ids, model = {}, 0, [], None
+    probs = {}
     for group in groups:
         response = client.system_one(state=state, questions=group, model=JEV_MODEL)
-        model = response.model
-        ids.append(response.request_id)
-        tokens += response.usage.input_tokens or 0
-        for qid in group:
-            probs[qid] = float(response.answers[qid].noul)
-    return model, probs, tokens, ids
+        # The call returned, so it was billed. Count it before any parsing can fail.
+        try:
+            tokens = response.usage.input_tokens
+        except AttributeError:
+            tokens = None
+        if isinstance(tokens, int) and not isinstance(tokens, bool) and tokens >= 0:
+            acc["tokens"] += tokens
+        else:
+            acc["unknown_calls"] += 1
+        try:
+            acc["ids"].append(response.request_id)
+            acc["models"].append(response.model)
+            for qid in group:
+                probs[qid] = float(response.answers[qid].noul)
+        except (KeyError, AttributeError, ValueError, TypeError) as exc:
+            raise MalformedResponse(f"{type(exc).__name__}: {exc}") from exc
+    return probs
 
 
 def score_with_jev(items, client, cache: JudgeCache, meter: SpendMeter, *,
@@ -131,28 +157,48 @@ def score_with_jev(items, client, cache: JudgeCache, meter: SpendMeter, *,
                               "split_questions": split_questions})
             record["payload_path"] = str(path)
         started = time.monotonic()
+        acc = {"tokens": 0, "unknown_calls": 0, "ids": [], "models": []}
+        per_call = estimate / (len(QUESTION_IDS) if split_questions else 1)
+        probs = None
         try:
-            model, probs, tokens, ids = _call(client, item, split_questions)
+            probs = _call(client, item, split_questions, acc)
         except FATAL_ERRORS:
             raise
         except RECOVERABLE_ERRORS as exc:
             record["error"] = f"{type(exc).__name__}: {exc}"
-        except (KeyError, AttributeError, ValueError) as exc:
-            record["error"] = f"malformed response: {type(exc).__name__}: {exc}"
-        else:
-            record["latency_s"] = round(time.monotonic() - started, 3)
-            record.update(judge_model_resolved=model, p_equivalent=probs["equivalent"],
-                          p_task_valid=probs["task_valid"], p_material_error=probs["material_error"],
-                          input_tokens=tokens, request_id=",".join(ids))
-            record["cost_usd"] = jev_cost(tokens) if tokens else estimate
-            meter.add(record["cost_usd"])
-        if record["error"] is not None:
-            record["latency_s"] = round(time.monotonic() - started, 3)
+            exc_id = getattr(exc, "request_id", None)
+            if exc_id:
+                acc["ids"].append(exc_id)
+        except MalformedResponse as exc:
+            record["error"] = f"malformed response: {exc}"
+        record["latency_s"] = round(time.monotonic() - started, 3)
+        # Bill every call that returned, even if a later call or the parsing failed.
+        # A call whose usage is unknown is charged the per-call worst-case estimate.
+        record["cost_usd"] = jev_cost(acc["tokens"]) + acc["unknown_calls"] * per_call
+        record["input_tokens"] = acc["tokens"] if (acc["tokens"] or not acc["unknown_calls"]) else None
+        record["request_id"] = ",".join(str(i) for i in acc["ids"]) or None
+        if acc["models"]:
+            record["resolved_models"] = list(acc["models"])
+            distinct = list(dict.fromkeys(acc["models"]))
+            record["judge_model_resolved"] = "|".join(map(str, distinct))
+            if len(distinct) > 1 and record["error"] is None:
+                record["error"] = f"resolved model differs between calls: {distinct}"
+        if probs is not None:
+            record.update(p_equivalent=probs["equivalent"], p_task_valid=probs["task_valid"],
+                          p_material_error=probs["material_error"])
+        meter.add(record["cost_usd"])
+        exceeded = record["cost_usd"] > estimate * (1 + 1e-9) + 1e-12
         if split_questions:
             record["split_questions"] = True
         cache.put(record)
         records.append(record)
         remember(item, record)
+        if exceeded:
+            error = EstimateExceeded(
+                f"{item['item_id']}: actual cost ${record['cost_usd']:.6f} exceeded the estimate "
+                f"${estimate:.6f}; the cap check is no longer trustworthy, stopping")
+            error.records = records
+            raise error
     return records
 
 
@@ -187,6 +233,17 @@ def load_items(stage: str, tasks: list[str]) -> list[dict]:
     return items
 
 
+def resolve_out(value: str) -> Path | None:
+    """Resolve against the repo root; accept only <ROOT>/runs/p14-*/..."""
+    path = Path(value)
+    resolved = (path if path.is_absolute() else ROOT / path).resolve()
+    try:
+        parts = resolved.relative_to((ROOT / "runs").resolve()).parts
+    except ValueError:
+        return None
+    return resolved if parts and parts[0].startswith("p14-") else None
+
+
 def _parse(argv):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--items", choices=("calibration", "pilot"), required=True)
@@ -202,9 +259,9 @@ def _parse(argv):
 
 def main(argv=None) -> int:
     args = _parse(argv)
-    out = Path(args.out)
-    if not out.parts or out.name == "" or not out.name.startswith("p14-") or out.parent.name != "runs":
-        print(f"refusing --out {args.out}: must be runs/p14-<name>", file=sys.stderr)
+    out = resolve_out(args.out)
+    if out is None:
+        print(f"refusing --out {args.out}: must resolve to <repo>/runs/p14-<name>[/...]", file=sys.stderr)
         return 2
     if not (args.cap_usd >= 0 and math.isfinite(args.cap_usd)):
         print("--cap-usd must be a finite non-negative number", file=sys.stderr)
@@ -242,9 +299,10 @@ def main(argv=None) -> int:
     try:
         records = score_with_jev(items, client, cache, meter, payload_dir=out / "payloads",
                                  split_questions=args.split_questions)
-    except SpendCapReached as exc:
+    except (SpendCapReached, EstimateExceeded) as exc:
         print(f"STOPPED: {exc}", file=sys.stderr)
-        records, status = exc.records, 3
+        records = exc.records
+        status = 3 if isinstance(exc, SpendCapReached) else 4
     name = "records-split.jsonl" if args.split_questions else "records.jsonl"
     tmp = out / (name + ".tmp")
     tmp.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records), encoding="utf-8")
