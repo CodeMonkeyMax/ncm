@@ -17,6 +17,7 @@ from omegaconf import OmegaConf
 from huggingface_hub import snapshot_download, try_to_load_from_cache
 
 from verify_p0a import main as verify_artifacts
+from sudoku_levels import SUDOKU_TASKS, is_sudoku, sudoku_path
 
 ROOT = Path(__file__).resolve().parents[1]
 UPSTREAM = ROOT / ".local" / "upstream" / "ncm"
@@ -25,7 +26,8 @@ LOCK = ROOT / "configs" / "phase0" / "requirements-lock.txt"
 
 
 def artifact_task_path(task: str) -> str:
-    paths = {"xsum": "xsum", "sudoku-easy": "sudoku/easy", "wmt14": "wmt14"}
+    paths = {"xsum": "xsum", "wmt14": "wmt14",
+             **{t: sudoku_path(t).as_posix() for t in SUDOKU_TASKS}}
     try:
         return paths[task]
     except KeyError as exc:
@@ -99,7 +101,7 @@ def attach_references(generation_shard: Path, reference_path: Path, output: Path
         raise ValueError("generation shard indices or hypothesis count do not match")
     if shard["refs"] != [""] * count or len(refs) < count:
         raise ValueError("generation placeholders or reference count do not match")
-    if task == "sudoku-easy":
+    if is_sudoku(task):
         sys.path.insert(0, str(UPSTREAM))
         try:
             from tokenization.sudoku_tokenizer import SudokuTokenizer
@@ -146,7 +148,7 @@ def normalize(shard_path: Path, source_path: Path, count: int, task: str,
             "task": task, "input_id": i, "example_id": f"{task}:test:{i}",
             "reference_id": f"{task}:test:{i}",
             "constraints": "preserve clues and solve 9x9 grid"
-            if task == "sudoku-easy" else
+            if is_sudoku(task) else
             "translate the source sentence" if task == "wmt14" else
             "summarize the source article",
         }
@@ -167,7 +169,7 @@ def normalize(shard_path: Path, source_path: Path, count: int, task: str,
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--task", choices=("xsum", "sudoku-easy", "wmt14"), required=True)
+    ap.add_argument("--task", choices=("xsum", *SUDOKU_TASKS, "wmt14"), required=True)
     ap.add_argument("--n", type=int, required=True)
     ap.add_argument("--bs", type=int, default=4)
     ap.add_argument("--gpu", type=int, default=0)

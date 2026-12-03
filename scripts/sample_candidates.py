@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import time
+from sudoku_levels import SUDOKU_TASKS, is_sudoku, sudoku_path
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -145,7 +146,7 @@ def context_for(task: str, input_row: dict[str, Any], split: str) -> dict[str, A
         "task": task,
         "input_id": input_id,
         "example_id": f"{task}:{split}:{input_id}",
-        "constraints": "preserve clues and solve 9x9 grid" if task == "sudoku-easy" else
+        "constraints": "preserve clues and solve 9x9 grid" if is_sudoku(task) else
         "translate the source sentence" if task == "wmt14" else
         "summarize the source article",
     }
@@ -211,7 +212,7 @@ def prepare_model(config: Any, checkpoint: Path, manifest: dict[str, Any]):
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--task", choices=("xsum", "sudoku-easy", "wmt14"), required=True)
+    parser.add_argument("--task", choices=("xsum", *SUDOKU_TASKS, "wmt14"), required=True)
     parser.add_argument("--inputs-jsonl", type=Path, required=True)
     parser.add_argument("--references-jsonl", type=Path, required=True)
     parser.add_argument("--run-id", required=True)
@@ -291,8 +292,8 @@ def main() -> None:
         "upstream_commit": manifest["upstream"]["commit"],
         "config_sha256": digest(config_path),
         "generator_sha256": digest(CHECKPOINTS / args.task / "generator.pt")
-        if args.task != "sudoku-easy" else
-        digest(CHECKPOINTS / "sudoku" / "easy" / "generator.pt"),
+        if not is_sudoku(args.task) else
+        digest(CHECKPOINTS / sudoku_path(args.task) / "generator.pt"),
         "inputs_path": str(inputs_path),
         "inputs_sha256": digest(inputs_path),
         "dataset_manifest_path": str(dataset_manifest_path),
@@ -352,7 +353,7 @@ def main() -> None:
             raise RuntimeError("CUDA is unavailable")
         checkpoint_rel = {
             "xsum": Path("xsum"),
-            "sudoku-easy": Path("sudoku") / "easy",
+            **{t: sudoku_path(t) for t in SUDOKU_TASKS},
             "wmt14": Path("wmt14"),
         }[args.task]
         model_load_started = datetime.now(timezone.utc).isoformat()

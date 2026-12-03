@@ -53,6 +53,36 @@
         "path": "wmt14/config.yaml",
         "size": 2177,
         "git_oid": "6826002535d2b9b62298f4e041b929232055b6fa"
+      },
+      {
+        "path": "sudoku/medium/generator.pt",
+        "size": 102560203,
+        "sha256": "8336b53fa3dcbddd9375374b8b7409feba2c2ae3b5a1fc5167ecd7852b26ae17"
+      },
+      {
+        "path": "sudoku/medium/tokenizer.pt",
+        "size": 59816209,
+        "sha256": "aca5523a0c477a6f142bfd6c2ba157353c01b1e3f072bb0f75e34b3b75ebc211"
+      },
+      {
+        "path": "sudoku/medium/config.yaml",
+        "size": 1982,
+        "git_oid": "02bd6dd8ef5f7dcbe15206fef163d4d880fd9fc6"
+      },
+      {
+        "path": "sudoku/hard/generator.pt",
+        "size": 102560203,
+        "sha256": "9e0bfe44abc1ca3930b7a63cd56cd0b9564b95e29edfe12dd0903207b89df8b8"
+      },
+      {
+        "path": "sudoku/hard/tokenizer.pt",
+        "size": 59816209,
+        "sha256": "3bc6aecad8e15820f9d9bb09750e3c59bdf91ca953f1f11dbd109aaed1d80c0b"
+      },
+      {
+        "path": "sudoku/hard/config.yaml",
+        "size": 1980,
+        "git_oid": "c21f90e1eb874b09dbefed466c5292bdac756752"
       }
     ]
   },
@@ -90,6 +120,26 @@
         "path": "wmt14/reference_translations.pickle",
         "size": 366263,
         "sha256": "3dcef81d8aeded13f79917cd6b794d2ca9f33223bf35c1fff1c5643eae0df52b"
+      },
+      {
+        "path": "sudoku/medium/puzzles.pickle",
+        "size": 372063,
+        "sha256": "d49cd2b380bdce748b10a7f0847637b5e160bd107b67f91dca93670b15190871"
+      },
+      {
+        "path": "sudoku/medium/solutions.pickle",
+        "size": 364063,
+        "sha256": "b52de75f5e4642adca58b18967bcd4bbcafa699c61b21ac33ee0fd7389e0d576"
+      },
+      {
+        "path": "sudoku/hard/puzzles.pickle",
+        "size": 372063,
+        "sha256": "dd7b6763e5594094a1366ac8423f87fc9431056721c61df52ce3490023f17d5e"
+      },
+      {
+        "path": "sudoku/hard/solutions.pickle",
+        "size": 364063,
+        "sha256": "b52de75f5e4642adca58b18967bcd4bbcafa699c61b21ac33ee0fd7389e0d576"
       }
     ]
   },

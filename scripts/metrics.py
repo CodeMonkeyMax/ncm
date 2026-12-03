@@ -9,6 +9,7 @@ from typing import Any
 import json
 
 import sacrebleu
+from sudoku_levels import SUDOKU_TASKS, is_sudoku, sudoku_path
 from rouge_score import rouge_scorer
 
 
@@ -306,7 +307,7 @@ def score_run(run_dir: Path) -> dict[str, Any]:
     contexts = read_jsonl(run_dir / "contexts.jsonl")
     task, ordered = validate_records(candidates, references, contexts)
     scorers = {
-        "sudoku-easy": score_sudoku,
+        **{t: score_sudoku for t in SUDOKU_TASKS},
         "xsum": score_xsum,
         "wmt14": score_wmt14,
     }

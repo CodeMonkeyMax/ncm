@@ -7,6 +7,7 @@ import hashlib
 import json
 import random
 import time
+from sudoku_levels import SUDOKU_TASKS, is_sudoku, sudoku_path
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -68,7 +69,7 @@ def _per_candidate_metrics(
             }
             for row in rows
         }
-    if task == "sudoku-easy":
+    if is_sudoku(task):
         rows = score_sudoku(ordered)["per_candidate"]
         return {
             row["candidate_id"]: {
@@ -105,7 +106,7 @@ def _source_complexity(context: dict[str, Any], task: str) -> int:
     if task == "wmt14":
         return len(context["source_text"].split())
     source_ids = context["source_token_ids"]
-    if task == "sudoku-easy":
+    if is_sudoku(task):
         return sum(token in range(1, 10) for token in source_ids)
     return len(source_ids)
 
@@ -206,7 +207,7 @@ def analyze_candidate_pool(
     baseline_scorer = {
         "xsum": score_xsum,
         "wmt14": score_wmt14,
-        "sudoku-easy": score_sudoku,
+        **{t: score_sudoku for t in SUDOKU_TASKS},
     }[task]
     greedy_metrics_summary = baseline_scorer(greedy_ordered)
     greedy_metrics_summary.pop("per_candidate", None)
@@ -242,7 +243,7 @@ def analyze_candidate_pool(
         "metric_definitions": {
             "xsum": "mean per-example ROUGE F-measure, percentage; oracle maximizes each metric independently",
             "wmt14": "rank-one corpus BLEU/chrF; oracle ranks each candidate by sentence-level chrF",
-            "sudoku-easy": "per-candidate exact, valid-grid, and clue-preservation rates",
+            **{t: "per-candidate exact, valid-grid, and clue-preservation rates" for t in SUDOKU_TASKS},
         }[task],
         "bootstrap": {
             "method": "paired resampling over input IDs",
@@ -356,7 +357,7 @@ def analyze_candidate_pool(
                 k * len(pools) - sum(unique_counts.values())
             ) / (k * len(pools)),
         }
-        mean_words = None if task == "sudoku-easy" else sum(
+        mean_words = None if is_sudoku(task) else sum(
             len(row["text"].split()) for pool in pools.values() for row in pool[:k]
         ) / (len(pools) * k)
         errors = sum(
@@ -378,7 +379,7 @@ def analyze_candidate_pool(
             result["rank1_metrics"] = score_xsum(
                 validate_records(rank1, references, contexts)[1]
             )
-        elif task == "sudoku-easy" and k == 1:
+        elif is_sudoku(task) and k == 1:
             rank1 = [row for pool in pools.values() for row in pool[:1]]
             result["rank1_metrics"] = score_sudoku(
                 validate_records(rank1, references, contexts)[1]
