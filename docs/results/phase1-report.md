@@ -276,11 +276,24 @@ So most false passes come from the judge trusting text that matches the referenc
 - In the second-judge sample (28 per system and label, faithful summaries oversampled), the second judge's false-fail rate is 14% on Gold and **71-93%** on the four systems.
 - Its overall false-fail is 72.1% and false-pass is 7.1%, so it is no better than Jev.
 
-Two independent judges agree with each other here and disagree with the annotators. Two explanations remain open:
-1. **Truncation.** The annotators read the whole article; the judges read 512 tokens. A fact later in the article makes a summary faithful to humans but unsupported for the judge.
-2. **Lenient annotation.** The crowd workers may have missed unsupported content in fluent system summaries.
+Two independent judges agree with each other here and disagree with the annotators.
 
-A run on the full articles would separate these. It needs the full XSum test split (`EdinburghNLP/xsum`, 16.7 MB), which is not on disk and needs owner approval to download.
+**Full-article check: truncation does not explain the false fails (approved after the main run).** The annotators read the whole article; the judges read 512 tokens. To test this, Jev scored all 2,460 summaries again with the full article as `source`. The articles came from `EdinburghNLP/xsum` (test parquet, sha256 `224e9dbc…`), matched by BBC id; summaries and article starts were checked against the pinned split (`full-report.json`).
+
+| Jev `material_error`, majority label | False-fail | False-pass |
+|---|---:|---:|
+| 512-token prefix (main run) | 51.4% (45.2-57.5) | 4.3% (3.6-5.3) |
+| Full article | 52.6% (46.4-58.7) | 4.8% (4.0-5.8) |
+| Prefix, only the 330 articles that fit inside it | 48.3% (40.3-56.3) | 3.4% (2.6-4.4) |
+
+- Only 162 of the 492 articles are longer than the prefix. For the other 330, the judges already saw the whole article, and the false-fail rate is still 48%.
+- Giving Jev the full article changes no system's false-fail rate by more than 4 points.
+
+So the false fails come from the judges or from the annotators, not from truncation:
+- **Judge too strict:** both judges may reject paraphrase or mild inference in system summaries that humans accept.
+- **Annotators too lenient:** the crowd workers may have missed unsupported content in fluent system summaries.
+
+This data cannot separate the two. A small blind owner review of human-faithful system summaries that Jev rejects would.
 
 **Casing check.** Lowercased Gold, as annotated, is judged slightly more leniently than the cased original (mean `p_material_error` +0.028 when cased; 49 of 492 three-way decisions change). All systems were judged in lowercase, so this does not affect comparisons between systems.
 
@@ -292,13 +305,14 @@ A run on the full articles would separate these. It needs the full XSum test spl
 | Cased Gold check | Jev | 492 | 0.02 |
 | Blank-reference check (post hoc) | Jev | 2,460 | 0.11 |
 | Stratified sample | second | 280 | 1.84 |
-| **Total** | | | **2.08**, under the $5 cap |
+| Full-article check | Jev | 2,460 | 0.13 |
+| **Total** | | | **2.21**, under the $5 cap |
 
-Project API spend to date: $14.88 + $2.08 = **$16.96**.
+Project API spend to date: $14.88 + $2.21 = **$17.09**.
 
 ### Decision
 
-Under the pre-registered rule, XSum stays out of semantic scoring, and the Phase 1 XSum semantic curves remain uninterpretable. For Phase 2, an XSum selector cannot be scored with these judges. A reference-free judge question fixes the false passes in this data but not the false fails. Whether the false fails are judge error or truncation is the open question the full-article run would answer.
+Under the pre-registered rule, XSum stays out of semantic scoring, and the Phase 1 XSum semantic curves remain uninterpretable. For Phase 2, an XSum selector cannot be scored with these judges. A reference-free judge question fixes the false passes in this data but not the false fails. The full-article run rules out truncation as the cause of the false fails; they come from judge strictness or annotator leniency.
 
 ## Semantic appendix: P1.4a pilot (inputs 0-24)
 

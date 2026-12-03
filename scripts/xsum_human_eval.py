@@ -309,6 +309,49 @@ def cmd_build(out: Path) -> int:
     return 0
 
 
+FULL_PARQUET = ROOT / ".local" / "artifacts" / "xsum-full" / "test-00000-of-00001.parquet"
+
+
+def cmd_full(out: Path) -> int:
+    """Full article text per annotated bbcid, checked against the pinned split.
+
+    Checks: the parquet summary equals the pinned reference at the mapped position, and the
+    article's start equals the start of the 512-token prefix the judges saw."""
+    import pyarrow.parquet as pq
+    items = _read_jsonl(out / "items.jsonl")
+    table = pq.read_table(FULL_PARQUET).to_pylist()
+    by_id = {r["id"]: r for r in table}
+    _, references = _load_dataset()
+    full, problems = {}, []
+    for it in items:
+        b = it["bbcid"]
+        if b in full:
+            continue
+        row = by_id.get(b)
+        if row is None:
+            problems.append((b, "missing"))
+            continue
+        if _alnum(row["summary"]) != _alnum(references[it["test_position"]]):
+            problems.append((b, "summary differs"))
+        if _alnum(it["source"])[:200] != _alnum(row["document"])[:200]:
+            problems.append((b, "article start differs"))
+        if _alnum(row["summary"])[:40] in _alnum(row["document"]):
+            problems.append((b, "document contains the summary"))
+        full[b] = row["document"]
+    report = {"articles": len(full), "problems": problems,
+              "mean_chars_full": sum(map(len, full.values())) / len(full),
+              "mean_chars_prefix": sum(len(i["source"]) for i in items if i["system"] == "Gold") / len(full),
+              "articles_longer_than_prefix": sum(
+                  1 for i in items if i["system"] == "Gold"
+                  and len(_alnum(full[i["bbcid"]])) > len(_alnum(i["source"])) + 20)}
+    print(json.dumps(report, indent=2))
+    if problems:
+        return 2
+    (out / "full-articles.json").write_text(json.dumps(full, ensure_ascii=False), encoding="utf-8")
+    (out / "full-report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    return 0
+
+
 def cmd_sample(out: Path) -> int:
     items = _read_jsonl(out / "items.jsonl")
     picked = stratified_sample(items)
@@ -323,6 +366,9 @@ def _items_for(out: Path, which: str) -> list[dict]:
         return items
     if which == "cased-gold":
         return _read_jsonl(out / "items-cased-gold.jsonl")
+    if which == "full-article":  # diagnostic (approved after the main run): the whole article as `source`
+        full = json.loads((out / "full-articles.json").read_text(encoding="utf-8"))
+        return [dict(i, item_id=i["item_id"] + ":full", source=full[i["bbcid"]]) for i in items]
     if which == "no-reference":  # post-hoc check (not pre-registered): is the judge anchored on `reference`?
         return [dict(i, item_id=i["item_id"] + ":noref", reference="") for i in items]
     ids = {r["item_id"] for r in _read_jsonl(out / "second-sample.jsonl")}
@@ -407,9 +453,9 @@ def cmd_analyze(out: Path) -> int:
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("command", choices=("build", "jev", "sample", "second", "analyze"))
+    p.add_argument("command", choices=("build", "full", "jev", "sample", "second", "analyze"))
     p.add_argument("--out", default=str(DEFAULT_OUT))
-    p.add_argument("--which", choices=("all", "cased-gold", "no-reference"), default="all", help="jev: item set")
+    p.add_argument("--which", choices=("all", "cased-gold", "no-reference", "full-article"), default="all", help="jev: item set")
     p.add_argument("--cap-usd", type=float, default=None)
     p.add_argument("--dry-run", action="store_true")
     args = p.parse_args(argv)
@@ -423,6 +469,8 @@ def main(argv=None) -> int:
         return 2
     if args.command == "build":
         return cmd_build(out)
+    if args.command == "full":
+        return cmd_full(out)
     if args.command == "sample":
         return cmd_sample(out)
     if args.command == "jev":

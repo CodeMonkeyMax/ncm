@@ -64,7 +64,7 @@ The second judge is supporting evidence only. Uncertain decisions are reported b
 
 The annotators read the whole article; the judges read only the first 512 tokens. A summary supported by a fact later in the article is faithful to humans but unsupported for the judge. So part of any false-fail rate may come from truncation, not from judge error. For our use this is still the relevant question: the NCM model and any selector see only the prefix.
 
-A full-article run would separate the two. The full XSum test split (`EdinburghNLP/xsum`, `data/test-00000-of-00001.parquet`, 16.7 MB) is not on disk. Downloading it needs separate owner approval, so that run is optional and not part of the decision rule.
+A full-article run would separate the two. The full XSum test split (`EdinburghNLP/xsum`, `data/test-00000-of-00001.parquet`, 16.7 MB) is not on disk. Downloading it needs separate owner approval, so that run is optional and not part of the decision rule. (Approved and run 2026-12-03 after the main result; see the report.)
 
 ## 8. Budget
 
