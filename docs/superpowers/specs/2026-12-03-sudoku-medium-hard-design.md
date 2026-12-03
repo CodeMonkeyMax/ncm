@@ -37,7 +37,7 @@ Record: `.local/artifacts/sudoku-medium-hard-download.json`.
 
 - Each level holds 2,000 puzzles.
 - `solutions.pickle` is byte-identical across easy, medium and hard, so all three levels use the same solved grids.
-- The levels are nested. Each level removes about five more clues than the one before (about 52, 47 and 42 filled cells by token count). Puzzle *i* is the same grid at every level, which makes difficulty the only variable.
+- The levels are nested. Each level removes about five more clues than the one before (exactly 40, 35 and 30 clues; corrected 2026-12-03, an earlier draft gave 52/47/42 from a wrong token count). Puzzle *i* is the same grid at every level, which makes difficulty the only variable.
 - The only config difference from easy is training dropout (0.2 versus 0.1). It has no effect at inference.
 
 ## 3. Plan

@@ -42,6 +42,13 @@ PILOT_RUNS = {
     "xsum": ROOT / "runs" / "p13-xsum-test200-k64-v1",
     "wmt14": ROOT / "runs" / "p13-wmt14-test200-k64-v1",
 }
+# P1.8: score another frozen WMT pool (a newer test year) through the same pipeline by
+# naming its run directory under runs/. Item ids repeat across pools, so each pool needs
+# its own output directories.
+_WMT_POOL_OVERRIDE = os.environ.get("NCM_WMT14_POOL_RUN")
+if _WMT_POOL_OVERRIDE:
+    PILOT_RUNS["wmt14"] = ROOT / "runs" / _WMT_POOL_OVERRIDE
+    print(f"NOTE: wmt14 judge pool is {PILOT_RUNS['wmt14']}", file=sys.stderr)
 PILOT_INPUT_IDS = range(25)
 # Held-out stages: the pilot (stage 2-3) and the full 200-input pool (stage 4). The full
 # stage contains the pilot inputs, so its cache can be seeded from the pilot's cache.
