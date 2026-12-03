@@ -1,12 +1,13 @@
 import hashlib
 import json
+import re
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from semantic_inputs import load_judge_items, verify_frozen
+from semantic_inputs import MODEL_PREFIX_LEN, ROOT, load_judge_items, verify_frozen
 
 
 def write_jsonl(path, rows):
@@ -65,6 +66,25 @@ class SemanticInputsTest(unittest.TestCase):
         self.assertEqual(items[0]["instructions"], "do the task")
         self.assertEqual(items[0]["candidate"], "cand a")
         self.assertIsNone(items[0]["skip_reason"])
+
+    def test_xsum_source_is_cut_to_what_the_model_read(self):
+        # The XSum model reads only the first MODEL_PREFIX_LEN["xsum"] source tokens, so
+        # the judges must see the same prefix, not the full stored article.
+        run = build_run(self.tmp)
+        long_ids = list(range(1000, 1000 + MODEL_PREFIX_LEN["xsum"] + 40)) + [50257] * 8
+        ctxs = [json.loads(l) for l in (run / "contexts.jsonl").read_text().splitlines()]
+        ctxs[0]["source_token_ids"] = long_ids
+        write_jsonl(run / "contexts.jsonl", ctxs)
+        seen = []
+        load_judge_items(run, [0], decode=lambda ids: seen.append(list(ids)) or "x")
+        self.assertEqual(seen[0], long_ids[:MODEL_PREFIX_LEN["xsum"]])
+
+    def test_xsum_prefix_len_matches_checkpoint_config(self):
+        config = ROOT / ".local" / "artifacts" / "checkpoints" / "xsum" / "config.yaml"
+        if not config.exists():
+            self.skipTest("xsum checkpoint config not available")
+        match = re.search(r"^\s*prefix_len:\s*(\d+)", config.read_text(encoding="utf-8"), re.M)
+        self.assertEqual(int(match.group(1)), MODEL_PREFIX_LEN["xsum"])
 
     def test_wmt14_source_is_source_text(self):
         run = build_run(self.tmp, task="wmt14")

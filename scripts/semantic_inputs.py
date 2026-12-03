@@ -12,6 +12,12 @@ from metrics import read_jsonl, validate_records
 
 ROOT = Path(__file__).resolve().parents[1]
 ARTIFACTS = ROOT / "configs" / "phase0" / "artifacts.json"
+# Source tokens the generating model actually read (`model.prefix_len` in
+# .local/artifacts/checkpoints/<task>/config.yaml; sample_candidates.prefix_for keeps
+# ids[:prefix_len]). Judges see the same prefix, so a candidate is never judged against
+# text its model was not given. WMT14 (96 Qwen tokens) needs no cut: every pilot source
+# is at most 92 tokens, and its source is text, not token ids.
+MODEL_PREFIX_LEN = {"xsum": 512}
 
 
 def gpt2_decoder() -> Callable[[list[int]], str]:
@@ -85,7 +91,7 @@ def load_judge_items(
     items = []
     for candidate, reference, context in ordered:
         if task == "xsum":
-            source = decode(context["source_token_ids"])
+            source = decode(context["source_token_ids"][:MODEL_PREFIX_LEN["xsum"]])
         else:
             source = context["source_text"]
         text = candidate["text"]

@@ -112,6 +112,32 @@ Never overwrite raw model outputs or conventional metric records with judge deci
 - **Phase 3:** If useful, consider using validator feedback in iterative revision, contingent on the released checkpoint's ability to consume feedback; do not treat resampling as revision.
 - **Future training:** Jev judgments might become preference/reward/filtered-supervision signals. Jev outputs do not directly backpropagate into NCM; optimization is a separate design and approval decision. Guard against reward hacking, judge overfitting, and feedback contamination.
 
+## Known deviations and data notes (P1.4a, recorded 2026-12-03)
+
+These were found at the calibration gate, before any threshold was frozen and before any held-out candidate was judged.
+
+**XSum references are often not supported by their article.** XSum was built by removing each BBC article's introductory sentence and using it as the summary; the rest of the article is the document. Details that appeared only in that sentence (full names, venues, figures) are absent from the document by construction. On the 50 development inputs, Jev rated 22 references as likely to contain a material error, and the second judge, which states reasons, cited details such as "Former Premier League footballer" and "70% of London schools" that the article never states. At (high, low) = (0.6, 0.4), Jev fails 44 of 100 XSum known-right cases (the references and lightly reworded copies) and the second judge fails 57; for WMT14 both fail 2 of 100.
+
+- Decision (owner): XSum correctness means **faithful to the source the model read**. The question wording is unchanged.
+- Consequence: an XSum pass rate is bounded by the dataset, not only by the model. Report the reference's own pass rate under the same rule beside every XSum semantic curve. Do not compare XSum semantic pass rates with lexical scores against the same references without that context.
+
+**The XSum model read a shortened article, and the judges see the same shortened article.**
+
+- The XSum checkpoint reads the first 512 source tokens (`model.prefix_len: 512` in the checkpoint config; `sample_candidates.prefix_for` keeps `ids[:prefix_len]`).
+- The held-out XSum articles were stored at no more than 560 tokens (right-padded) when the test set was prepared, so long articles had already lost their ends before Phase 1. How much was removed is not recorded here. The development articles used for calibration are not shortened (31 to 1,211 tokens).
+- In the pilot (inputs 0-24), 12 of 25 articles have more than 512 tokens (517 to 548), so the model never saw their last few sentences. From commit `P1.4a: Judge XSum candidates on the source prefix the model read` onward, `semantic_inputs.load_judge_items` gives every judge, and the owner's blind review, the same first 512 tokens.
+- WMT14 needs no cut: the model reads 96 tokens, and every pilot source is at most 92.
+- Calibration still uses full development articles, because the references being checked were written from the full article.
+
+**Calibration set and protocol changes made at the gate** (calibration set v2, `runs/p14-calibration-set-v2`):
+
+- `borrowed_sentence` joins the borrowed claim to the reference as a clause, so the case stays one sentence. It tests whether a judge catches an unsupported claim, not whether it counts sentences.
+- Jev's XSum task-valid question asks for a one-sentence summary, matching the second judge's "XSum one-sentence summary" framing.
+- XSum `dropped_clause` is excluded from the false-pass gate (`--gate-exclude xsum:dropped_clause`) but still reported: removing a trailing clause often leaves a valid summary, and both judges passed one such case. WMT14 `dropped_clause` still counts, because a missing clause is an untranslated part of the source.
+- The reference-equivalent curve needs `p_equivalent >= high` **and** `p_material_error <= low`: the equivalence question asks only whether the candidate keeps the reference's meaning, so it does not penalize added claims.
+- Second-judge `max_tokens` is 1,000 (the longest of 490 calibration answers used 766 output tokens).
+- Jev made no false pass at any of the 16 grid pairs, so the 2% gate did not constrain the threshold choice. The synthetic faults are coarse, so the audit sample is the main check on subtler errors.
+
 ## Reporting and stop criteria
 
 Publish separate conventional, Jev-estimated and independently verified measures where the sample size permits, including confidence intervals and example-level failure analysis.
