@@ -13,6 +13,8 @@ import json
 import math
 import sys
 import time
+import uuid
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -40,10 +42,6 @@ def custom_id_for(item_id: str) -> str:
     return hashlib.sha256(item_id.encode("utf-8")).hexdigest()[:60]
 
 
-def _system(item: dict[str, Any]) -> str | None:
-    return None  # second_judge_messages carries the whole prompt in the user turn
-
-
 def _params_kwargs(item: dict[str, Any]) -> dict[str, Any]:
     kwargs: dict[str, Any] = {
         "model": SECOND_MODEL,
@@ -52,9 +50,7 @@ def _params_kwargs(item: dict[str, Any]) -> dict[str, Any]:
         "output_config": {"effort": SECOND_EFFORT,
                           "format": {"type": "json_schema", "schema": SECOND_JUDGE_SCHEMA}},
     }
-    system = _system(item)
-    if system:
-        kwargs["system"] = system
+    # second_judge_messages returns only the user turn (the whole prompt), so no `system`.
     return kwargs
 
 
@@ -76,8 +72,10 @@ def build_batch_requests(items: list[dict]) -> list:
 
 
 def _item_input_tokens(item: dict[str, Any]) -> int:
+    if "est_input_tokens" in item:  # stub rebuilt from batches.jsonl (no held-out text)
+        return item["est_input_tokens"]
     kwargs = _params_kwargs(item)
-    blob = json.dumps({"system": kwargs.get("system"), "messages": kwargs["messages"],
+    blob = json.dumps({"messages": kwargs["messages"],
                        "schema": SECOND_JUDGE_SCHEMA}, ensure_ascii=False)
     return math.ceil(len(blob.encode("utf-8")) / BYTES_PER_TOKEN) + FRAMING_TOKENS
 
@@ -86,14 +84,14 @@ def worst_case_cost(items: list[dict]) -> float:
     return sum(second_cost(_item_input_tokens(i), SECOND_MAX_TOKENS) for i in items)
 
 
-def _base_record(item: dict[str, Any]) -> dict[str, Any]:
+def _base_record(item: dict[str, Any], batch_id: str | None = None) -> dict[str, Any]:
     return {
         "item_id": item["item_id"], "task": item["task"], "input_id": item.get("input_id"),
         "candidate_rank": item.get("candidate_rank"), "judge": "second",
         "request_hash": request_hash("second", item["task"]),
         "judge_model_resolved": None, "answers": None, "decision": None,
         "input_tokens": None, "output_tokens": None, "cost_usd": 0.0,
-        "stop_reason": None, "error": None,
+        "stop_reason": None, "error": None, "batch_id": batch_id,
     }
 
 
@@ -122,8 +120,10 @@ def _is_count(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
-def parse_result(result, item: dict[str, Any]) -> dict[str, Any]:
-    record = _base_record(item)
+def parse_result(result, item: dict[str, Any], batch_id: str | None = None) -> dict[str, Any]:
+    """`item` needs item_id and task; input_id, candidate_rank and est_input_tokens are optional.
+    The text fields are not needed unless usage is unknown and est_input_tokens is absent."""
+    record = _base_record(item, batch_id)
     kind = _get(_get(result, "result"), "type")
     if kind != "succeeded":
         record["error"] = f"batch result {kind}"  # not billed
@@ -160,33 +160,107 @@ def parse_result(result, item: dict[str, Any]) -> dict[str, Any]:
     return record
 
 
-# ---- batches.jsonl: append-only log of submitted / finished batches ----------
+# ---- batches.jsonl: append-only log of intent / submitted / finished rows ----
+# intent: written BEFORE create (item ids, custom_id -> entry with request_hash); submitted: after.
+# An entry holds item_id, task, input_id, candidate_rank, request_hash, est_input_tokens
+# and never any held-out text.
+
+class UnknownResult(RuntimeError):
+    """A batch returned a custom_id that is not in the stored mapping."""
+
+
+class IntentWithoutBatch(RuntimeError):
+    """An intent row has no batch id: a billed batch may exist."""
+
+
+def _repair_tail(path: Path) -> None:
+    """If the last line is unterminated: keep it (add newline) when valid JSON, else drop it."""
+    if not path.exists():
+        return
+    data = path.read_bytes()
+    if not data or data.endswith(b"\n"):
+        return
+    tail = data.rsplit(b"\n", 1)[-1]
+    try:
+        json.loads(tail.decode("utf-8"))
+        with open(path, "ab") as f:
+            f.write(b"\n")
+    except ValueError:
+        with open(path, "r+b") as f:
+            f.truncate(len(data) - len(tail))
+
 
 def _append(path: Path, row: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    _repair_tail(path)
     with open(path, "a", encoding="utf-8", newline="\n") as f:
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
         f.flush()
 
 
-def _unfinished_batches(path: Path) -> list[dict]:
+def _read_log(path: Path) -> list[dict]:
     if not path.exists():
         return []
-    open_batches: dict[str, dict] = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
+    lines = path.read_bytes().split(b"\n")
+    terminated = lines[-1] == b""
+    if terminated:
+        lines.pop()
+    rows = []
+    for number, raw in enumerate(lines, start=1):
+        if not raw.strip():
             continue
-        row = json.loads(line)
-        if row["event"] == "submitted":
+        try:
+            rows.append(json.loads(raw.decode("utf-8")))
+        except ValueError as exc:
+            if number == len(lines) and not terminated:
+                warnings.warn(f"{path}: ignoring partial last line {number} ({exc})", stacklevel=3)
+                break
+            raise ValueError(f"{path}: malformed row at line {number}: {exc}") from exc
+    return rows
+
+
+def _unfinished_batches(path: Path) -> list[dict]:
+    """Submitted batches without a finished row. Raises IntentWithoutBatch on a dangling intent."""
+    open_batches: dict[str, dict] = {}
+    intents: dict[str, dict] = {}
+    for row in _read_log(path):
+        if row["event"] == "intent":
+            intents[row["intent_id"]] = row
+        elif row["event"] == "submitted":
+            intents.pop(row.get("intent_id"), None)
             open_batches[row["batch_id"]] = row
         elif row["event"] == "finished":
             open_batches.pop(row["batch_id"], None)
+    if intents:
+        raise IntentWithoutBatch(
+            f"{path} has {len(intents)} intent row(s) with no batch id: a request to create a batch "
+            "may have reached Anthropic and been billed. Check the Anthropic console (or list "
+            "batches) for a batch created at that time, then fix batches.jsonl by hand.")
     return list(open_batches.values())
 
 
 def _wait_for_end(client, batch_id: str, poll_seconds: float, sleep) -> None:
     while client.messages.batches.retrieve(batch_id).processing_status != "ended":
         sleep(poll_seconds)
+
+
+def _entry(item: dict[str, Any]) -> dict[str, Any]:
+    return {"item_id": item["item_id"], "task": item["task"], "input_id": item.get("input_id"),
+            "candidate_rank": item.get("candidate_rank"),
+            "request_hash": request_hash("second", item["task"]),
+            "est_input_tokens": _item_input_tokens(item)}
+
+
+def _cached_for_batch(cache: JudgeCache, entry: dict, batch_id: str):
+    """Cached record (success or error) for this item that came from this batch, else None."""
+    key = (entry["item_id"], "second", entry["request_hash"])
+    rec = cache.get(*key)
+    if rec is not None and rec.get("batch_id") == batch_id:
+        return rec
+    for rec in cache.errors():
+        if (rec["item_id"], rec["judge"], rec["request_hash"]) == key and rec.get("batch_id") == batch_id:
+            return rec
+    return None
 
 
 def run_second_judge(items: list[dict], client, cache: JudgeCache, meter: SpendMeter,
@@ -204,12 +278,19 @@ def run_second_judge(items: list[dict], client, cache: JudgeCache, meter: SpendM
         raise BatchMismatch(f"{log} has {len(resumed)} unfinished batches; resolve by hand")
     if resumed:
         batch = resumed[0]
-        if not set(by_id) <= set(batch["item_ids"]):
-            raise BatchMismatch(
-                f"unfinished batch {batch['batch_id']} covers different items than the current "
-                f"run ({len(set(by_id) - set(batch['item_ids']))} items not in it); "
-                f"refusing to guess. Finish or remove it in {log}.")
         batch_id, mapping = batch["batch_id"], dict(batch["custom_ids"])
+        in_batch = {e["item_id"] for e in mapping.values()}
+        if not set(by_id) <= in_batch:
+            raise BatchMismatch(
+                f"unfinished batch {batch_id} does not cover {len(set(by_id) - in_batch)} of the "
+                f"items now to be judged; refusing to guess. Finish or remove it in {log}.")
+        for i in live:
+            entry = mapping.get(custom_id_for(i["item_id"]))
+            if entry is not None and entry["request_hash"] != hashes[i["item_id"]]:
+                raise BatchMismatch(
+                    f"unfinished batch {batch_id}: item {i['item_id']!r} was submitted with a different "
+                    "request (request_hash changed: prompt, schema, model or settings). Refusing to "
+                    "resume; results would not match the current protocol.")
     elif todo:
         estimate = worst_case_cost(todo)
         if not meter.can_afford(estimate):
@@ -223,46 +304,74 @@ def run_second_judge(items: list[dict], client, cache: JudgeCache, meter: SpendM
         for i in todo:
             write_json(payloads / f"{_safe_name(i['item_id'])}.json",
                        {"model": SECOND_MODEL, **_params_kwargs(i)})
-        created = client.messages.batches.create(requests=build_batch_requests(todo))
-        batch_id = created.id
-        mapping = {custom_id_for(i["item_id"]): i["item_id"] for i in todo}
-        _append(log, {"event": "submitted", "batch_id": batch_id,
+        mapping = {custom_id_for(i["item_id"]): _entry(i) for i in todo}
+        requests = build_batch_requests(todo)
+        intent_id = uuid.uuid4().hex
+        _append(log, {"event": "intent", "intent_id": intent_id,
+                      "item_ids": [i["item_id"] for i in todo], "custom_ids": mapping})
+        batch_id = client.messages.batches.create(requests=requests).id
+        _append(log, {"event": "submitted", "intent_id": intent_id, "batch_id": batch_id,
                       "item_ids": [i["item_id"] for i in todo], "custom_ids": mapping})
     else:
         return _collect(live, cache, hashes, new_records)
 
     _wait_for_end(client, batch_id, poll_seconds, sleep)
-    estimate = worst_case_cost(todo)
+    estimate = 0.0
     actual = 0.0
+    seen: set[str] = set()
     unknown: list[str] = []
-    for result in client.messages.batches.results(batch_id):
-        item_id = mapping.get(result.custom_id)
-        if item_id is None:
-            unknown.append(result.custom_id)
-            continue
-        item = by_id.get(item_id)
-        if item is None or item_id in new_records:
-            continue  # already cached in an earlier partial run, or a duplicate result
-        record = parse_result(result, item)
-        new_records[item_id] = record
+
+    def stub(entry):
+        return {k: entry[k] for k in ("item_id", "task", "input_id", "candidate_rank")} | {
+            "est_input_tokens": entry["est_input_tokens"]}
+
+    def store(entry, record):
+        nonlocal estimate, actual
+        record["request_hash"] = entry["request_hash"]
+        new_records[entry["item_id"]] = record
         cache.put(record)
         meter.add(record["cost_usd"])
+        estimate += second_cost(entry["est_input_tokens"], SECOND_MAX_TOKENS)
         actual += record["cost_usd"]
-    for item_id, item in by_id.items():
-        if item_id not in new_records:  # batch returned nothing for it: error, not billed
-            record = _base_record(item)
-            record["error"] = "no result returned for item"
-            new_records[item_id] = record
-            cache.put(record)
-    if unknown:
-        raise RuntimeError(f"batch {batch_id} returned unknown custom_id(s): {unknown}; "
-                           "results for known items were cached, batch left unfinished")
-    _append(log, {"event": "finished", "batch_id": batch_id})
+
+    for result in client.messages.batches.results(batch_id):
+        entry = mapping.get(result.custom_id)
+        if entry is None:
+            unknown.append(result.custom_id)
+            continue
+        if result.custom_id in seen:
+            continue  # duplicate result
+        seen.add(result.custom_id)
+        existing = _cached_for_batch(cache, entry, batch_id)
+        if existing is not None:  # already cached (and metered) by an earlier partial run
+            new_records[entry["item_id"]] = existing
+            continue
+        store(entry, parse_result(result, stub(entry), batch_id))
+    for cid, entry in mapping.items():
+        if cid in seen:
+            continue
+        existing = _cached_for_batch(cache, entry, batch_id)
+        if existing is not None:
+            new_records[entry["item_id"]] = existing
+            continue
+        record = _base_record(stub(entry), batch_id)  # batch returned nothing: error, not billed
+        record["error"] = "no result returned for item"
+        store(entry, record)
     records = _collect(live, cache, hashes, new_records)
-    if actual > estimate * (1 + 1e-9) + 1e-12:
+    exceeded = actual > estimate * (1 + 1e-9) + 1e-12
+    if exceeded:
         error = EstimateExceeded(
             f"batch {batch_id}: actual cost ${actual:.6f} exceeded the worst-case estimate "
             f"${estimate:.6f}; the cap check is no longer trustworthy, stopping")
+    elif unknown:
+        error = UnknownResult(
+            f"batch {batch_id} returned unknown custom_id(s): {unknown}; results for known items "
+            "were cached, batch left unfinished")
+    else:
+        error = None
+    if not unknown:
+        _append(log, {"event": "finished", "batch_id": batch_id})
+    if error is not None:
         error.records = records
         raise error
     return records
@@ -373,10 +482,10 @@ def main(argv=None) -> int:
     status = 0
     try:
         records = run_second_judge(items, client, cache, meter, args.poll_seconds, out_dir=out)
-    except (SpendCapReached, EstimateExceeded) as exc:
+    except (SpendCapReached, EstimateExceeded, UnknownResult) as exc:
         print(f"STOPPED: {exc}", file=sys.stderr)
         records = exc.records
-        status = 3 if isinstance(exc, SpendCapReached) else 4
+        status = {SpendCapReached: 3, EstimateExceeded: 4}.get(type(exc), 5)
     tmp = out / "records.jsonl.tmp"
     tmp.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records), encoding="utf-8")
     tmp.replace(out / "records.jsonl")

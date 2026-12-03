@@ -1,6 +1,7 @@
 import json
 import sys
 import tempfile
+import warnings
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,10 +11,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from judge_cache import JudgeCache, SpendCapReached, SpendMeter, second_cost, spent_from_cache
 import judge_second
 from judge_second import (
-    BatchMismatch, EstimateExceeded, build_batch_requests, custom_id_for, parse_result,
+    BatchMismatch, EstimateExceeded, IntentWithoutBatch, UnknownResult, build_batch_requests, custom_id_for, parse_result,
     run_second_judge, select_uncertain, worst_case_cost,
 )
-from semantic_protocol import SECOND_MAX_TOKENS, SECOND_MODEL, request_hash
+from semantic_protocol import SECOND_EFFORT, SECOND_JUDGE_SCHEMA, SECOND_MAX_TOKENS, SECOND_MODEL, request_hash
 
 GOOD = {q: {"answer": a, "reason": "r"} for q, a in
         (("equivalent", "yes"), ("task_valid", "yes"), ("material_error", "no"))}
@@ -133,8 +134,11 @@ class RunTests(unittest.TestCase):
             records = run_second_judge(items, client, cache, meter, 0, out_dir=tmp, sleep=lambda s: None)
             self.assertEqual([r["item_id"] for r in records], [i["item_id"] for i in items])
             log = [json.loads(l) for l in (Path(tmp) / "batches.jsonl").read_text().splitlines()]
-            self.assertEqual(log[0]["event"], "submitted")
-            self.assertEqual(log[0]["custom_ids"][custom_id_for("c3")], "c3")
+            self.assertEqual([r["event"] for r in log], ["intent", "submitted", "finished"])
+            entry = log[1]["custom_ids"][custom_id_for("c3")]
+            self.assertEqual(entry["item_id"], "c3")
+            self.assertEqual(entry["request_hash"], request_hash("second", "xsum"))
+            self.assertNotIn("source 3", json.dumps(log))  # no held-out text in the log
             self.assertEqual(log[-1], {"event": "finished", "batch_id": "batch_1"})
 
     def test_worst_case_over_cap_submits_nothing(self):
@@ -229,12 +233,13 @@ class RunTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             cache, meter = setup(tmp)
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(UnknownResult) as ctx:
                 run_second_judge([item(1), item(2)], FakeClient(outcome), cache, meter, 0,
                                  out_dir=tmp, sleep=lambda s: None)
+            self.assertEqual([r["item_id"] for r in ctx.exception.records], ["c1", "c2"])
             self.assertIsNotNone(cache.get("c1", "second", request_hash("second", "xsum")))
             events = [json.loads(l)["event"] for l in (Path(tmp) / "batches.jsonl").read_text().splitlines()]
-            self.assertEqual(events, ["submitted"])  # not marked finished
+            self.assertEqual(events, ["intent", "submitted"])  # not marked finished
 
     def test_estimate_exceeded_writes_everything_then_raises(self):
         def outcome(cid, k):
@@ -249,7 +254,7 @@ class RunTests(unittest.TestCase):
             self.assertAlmostEqual(meter.spent_usd, 2 * second_cost(10_000_000, 0))
             self.assertAlmostEqual(spent_from_cache(JudgeCache(Path(tmp) / "cache.jsonl")), meter.spent_usd)
             events = [json.loads(l)["event"] for l in (Path(tmp) / "batches.jsonl").read_text().splitlines()]
-            self.assertEqual(events, ["submitted", "finished"])
+            self.assertEqual(events, ["intent", "submitted", "finished"])
 
     def test_missing_result_is_error_and_item_is_retried(self):
         class Short(FakeBatches):
@@ -265,6 +270,182 @@ class RunTests(unittest.TestCase):
             self.assertIsNone(recs[0]["error"])
             self.assertIsNotNone(recs[1]["error"])
             self.assertIsNone(recs[1]["decision"])
+
+
+class CrashAfterResults(Exception):
+    pass
+
+
+def crash_run(items, client, tmp, **kw):
+    """Run until polling starts, then crash (batch submitted, nothing cached)."""
+    def boom(s):
+        raise CrashAfterResults
+    cache, meter = setup(tmp)
+    with kw.get("ctx", unittest.TestCase()).assertRaises(CrashAfterResults):
+        run_second_judge(items, client, cache, meter, 0, out_dir=tmp, sleep=boom)
+
+
+class FixRound1Tests(unittest.TestCase):
+    def test_exact_params_sent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache, meter = setup(tmp)
+            client = FakeClient()
+            run_second_judge([item(1)], client, cache, meter, 0, out_dir=tmp, sleep=lambda s: None)
+            params = client.messages.batches.created[0][0]["params"]
+            self.assertEqual(params["output_config"], {
+                "effort": "medium", "format": {"type": "json_schema", "schema": SECOND_JUDGE_SCHEMA}})
+            self.assertEqual(params["max_tokens"], 4000)
+            self.assertEqual(params["model"], SECOND_MODEL)
+            self.assertEqual(SECOND_EFFORT, "medium")
+            for absent in ("thinking", "temperature", "fallbacks", "system"):
+                self.assertNotIn(absent, params)
+
+    def test_usage_unknown_billed_at_worst_case(self):
+        it = item(1)
+        res = succeeded("x")
+        res.result.message.usage = SimpleNamespace(input_tokens=None, output_tokens=None)
+        rec = parse_result(res, it)
+        self.assertTrue(rec["usage_unknown"])
+        self.assertAlmostEqual(rec["cost_usd"], worst_case_cost([it]))
+        self.assertIsNone(rec["error"])
+
+    def test_superset_resume_caches_and_meters_extras(self):
+        items = [item(n) for n in range(3)]
+        with tempfile.TemporaryDirectory() as tmp:
+            client = FakeClient()
+            crash_run(items, client, tmp, ctx=self)
+            cache, meter = setup(tmp)
+            records = run_second_judge(items[:1], client, cache, meter, 0, out_dir=tmp,
+                                       sleep=lambda s: None)
+            self.assertEqual([r["item_id"] for r in records], ["c0"])
+            self.assertEqual(len(client.messages.batches.created), 1)
+            for n in range(3):
+                self.assertIsNotNone(cache.get(f"c{n}", "second", request_hash("second", "xsum")))
+            self.assertAlmostEqual(meter.spent_usd, 3 * second_cost(1000, 200))
+            events = [json.loads(l)["event"] for l in (Path(tmp) / "batches.jsonl").read_text().splitlines()]
+            self.assertEqual(events[-1], "finished")
+
+    def test_resume_does_not_double_meter_billed_error(self):
+        items = [item(1), item(2)]
+
+        def outcome(cid, k):
+            return succeeded(cid, stop="refusal", text="") if k == 0 else succeeded(cid)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            client = FakeClient(outcome)
+            crash_run(items, client, tmp, ctx=self)
+            cache, meter = setup(tmp)
+            # Simulate a crash mid-caching: the billed refusal for c1 is already cached for batch_1.
+            first = parse_result(outcome(custom_id_for("c1"), 0), {"item_id": "c1", "task": "xsum"}, "batch_1")
+            cache.put(first)
+            meter.add(first["cost_usd"])
+            cache2, meter2 = setup(tmp)
+            self.assertAlmostEqual(meter2.spent_usd, second_cost(1000, 200))
+            records = run_second_judge(items, client, cache2, meter2, 0, out_dir=tmp, sleep=lambda s: None)
+            self.assertAlmostEqual(meter2.spent_usd, 2 * second_cost(1000, 200))  # c1 once, c2 once
+            rows = [json.loads(l) for l in (Path(tmp) / "cache.jsonl").read_text().splitlines()]
+            self.assertEqual(sorted(r["item_id"] for r in rows), ["c1", "c2"])  # no duplicate row
+            self.assertIsNotNone(records[0]["error"])
+            self.assertEqual(len(records), 2)
+
+    def test_crash_after_results_cached_before_finished_row(self):
+        items = [item(n) for n in range(2)]
+        with tempfile.TemporaryDirectory() as tmp:
+            client = FakeClient()
+            cache, meter = setup(tmp)
+            real_append = judge_second._append
+
+            def failing(path, row):
+                if row["event"] == "finished":
+                    raise CrashAfterResults
+                real_append(path, row)
+
+            judge_second._append = failing
+            try:
+                with self.assertRaises(CrashAfterResults):
+                    run_second_judge(items, client, cache, meter, 0, out_dir=tmp, sleep=lambda s: None)
+            finally:
+                judge_second._append = real_append
+            spent = meter.spent_usd
+            cache2, meter2 = setup(tmp)
+            self.assertAlmostEqual(meter2.spent_usd, spent)
+            records = run_second_judge(items, client, cache2, meter2, 0, out_dir=tmp, sleep=lambda s: None)
+            self.assertEqual(len(client.messages.batches.created), 1)
+            self.assertAlmostEqual(meter2.spent_usd, spent)  # nothing metered twice
+            self.assertEqual(len((Path(tmp) / "cache.jsonl").read_text().splitlines()), 2)
+            self.assertEqual(len(records), 2)
+            events = [json.loads(l)["event"] for l in (Path(tmp) / "batches.jsonl").read_text().splitlines()]
+            self.assertEqual(events[-1], "finished")
+
+    def test_request_hash_mismatch_on_resume_refuses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = FakeClient()
+            crash_run([item(1)], client, tmp, ctx=self)
+            log = Path(tmp) / "batches.jsonl"
+            rows = [json.loads(l) for l in log.read_text().splitlines()]
+            for row in rows:
+                for entry in row.get("custom_ids", {}).values():
+                    entry["request_hash"] = "0" * 64
+            log.write_text("".join(json.dumps(r) + "\n" for r in rows))
+            with self.assertRaises(BatchMismatch):
+                run_second_judge([item(1)], client, *setup(tmp), 0, out_dir=tmp, sleep=lambda s: None)
+            self.assertEqual(len(client.messages.batches.created), 1)
+
+    def test_intent_without_batch_id_refuses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            class FailCreate(FakeBatches):
+                def create(self, *, requests):
+                    raise TimeoutError("lost")
+
+            client = FakeClient()
+            client.messages.batches.__class__ = FailCreate
+            with self.assertRaises(TimeoutError):
+                run_second_judge([item(1)], client, *setup(tmp), 0, out_dir=tmp, sleep=lambda s: None)
+            events = [json.loads(l)["event"] for l in (Path(tmp) / "batches.jsonl").read_text().splitlines()]
+            self.assertEqual(events, ["intent"])
+            ok = FakeClient()
+            with self.assertRaises(IntentWithoutBatch) as ctx:
+                run_second_judge([item(1)], ok, *setup(tmp), 0, out_dir=tmp, sleep=lambda s: None)
+            self.assertIn("Anthropic console", str(ctx.exception))
+            self.assertEqual(ok.messages.batches.created, [])
+
+    def test_truncated_final_line_in_batches_log_is_tolerated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = FakeClient()
+            crash_run([item(1)], client, tmp, ctx=self)
+            log = Path(tmp) / "batches.jsonl"
+            with open(log, "a", encoding="utf-8") as f:
+                f.write('{"event": "finis')  # crash fragment, no newline
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                recs = run_second_judge([item(1)], client, *setup(tmp), 0, out_dir=tmp,
+                                        sleep=lambda s: None)
+            self.assertTrue(any("partial last line" in str(w.message) for w in caught))
+            self.assertEqual(len(client.messages.batches.created), 1)
+            self.assertIsNone(recs[0]["error"])
+            rows = [json.loads(l) for l in log.read_text().splitlines()]  # all lines valid again
+            self.assertEqual(rows[-1]["event"], "finished")
+
+    def test_malformed_middle_line_in_batches_log_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = FakeClient()
+            crash_run([item(1)], client, tmp, ctx=self)
+            log = Path(tmp) / "batches.jsonl"
+            log.write_text("garbage\n" + log.read_text())
+            with self.assertRaises(ValueError):
+                run_second_judge([item(1)], client, *setup(tmp), 0, out_dir=tmp, sleep=lambda s: None)
+
+    def test_unknown_custom_id_runs_estimate_check_first(self):
+        def outcome(cid, k):
+            return succeeded("bogus") if k == 1 else succeeded(cid, inp=10_000_000, out=0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache, meter = setup(tmp)
+            with self.assertRaises(EstimateExceeded) as ctx:
+                run_second_judge([item(1), item(2)], FakeClient(outcome), cache, meter, 0,
+                                 out_dir=tmp, sleep=lambda s: None)
+            self.assertEqual(len(ctx.exception.records), 2)
+            self.assertGreater(meter.spent_usd, 0)
 
 
 class SelectTests(unittest.TestCase):
