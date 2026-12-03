@@ -17,9 +17,18 @@ from pathlib import Path
 from typing import Any
 
 from analyze_phase1 import write_json
+from build_calibration_set import FAULT_TYPES
 from semantic_protocol import (
-    JUDGES, SECOND_MODEL, TASKS, decide_jev, protocol_hash, request_hash,
+    JEV_MODEL, JUDGES, SECOND_MODEL, TASKS, decide_jev, protocol_hash, request_hash,
 )
+
+# Exit codes of main()
+EXIT_NO_PAIR = 1
+EXIT_USAGE = 2
+EXIT_PROTOCOL_EXISTS = 3
+EXIT_INCOMPLETE = 4
+EXIT_WRONG_MODEL = 5
+EXIT_STALE_REQUEST = 6
 
 ROOT = Path(__file__).resolve().parents[1]
 GRID_HIGH = (0.6, 0.7, 0.8, 0.9)
@@ -92,15 +101,26 @@ def threshold_table(cases: list[dict], jev_records: list[dict]) -> list[dict]:
     return table
 
 
-def choose_thresholds(table: list[dict]) -> tuple[float, float] | None:
+def gate_false_pass_rate(row: dict, gate_exclude=frozenset()) -> float | None:
+    """False-pass rate over the row's known-wrong cells, leaving out excluded (task, fault)
+    cells. With no exclusion this equals row["false_pass_rate"]. Undefined (None) if no
+    known-wrong case is left."""
+    cells = [cell for fault, cell in row["by_fault_type"].items()
+             if (row["task"], fault) not in gate_exclude]
+    return _rate(sum(c["false_pass"] for c in cells), sum(c["n"] for c in cells))
+
+
+def choose_thresholds(table: list[dict], gate_exclude=frozenset()) -> tuple[float, float] | None:
     """Among pairs where every task meets MAX_FALSE_PASS, take the least pooled uncertain
-    share; ties go to the higher `high`, then the lower `low`. An undefined rate fails."""
+    share; ties go to the higher `high`, then the lower `low`. An undefined rate fails.
+    Cells in gate_exclude ((task, fault_type) pairs) do not count toward the gate."""
     pairs: dict[tuple[float, float], list[dict]] = {}
     for row in table:
         pairs.setdefault((row["high"], row["low"]), []).append(row)
     best_key = best = None
     for (high, low), rows in pairs.items():
-        if any(r["false_pass_rate"] is None or r["false_pass_rate"] > MAX_FALSE_PASS for r in rows):
+        rates = [gate_false_pass_rate(r, gate_exclude) for r in rows]
+        if any(rate is None or rate > MAX_FALSE_PASS for rate in rates):
             continue
         scored = sum(r["n_scored"] for r in rows)
         if not scored:
@@ -164,7 +184,45 @@ def _parse(argv):
     p.add_argument("--protocol", default=DEFAULT_PROTOCOL, help="must be under configs/phase1/")
     p.add_argument("--new-version", action="store_true",
                    help="write semantic-protocol-v2.json instead of refusing to overwrite")
+    p.add_argument("--allow-incomplete", action="store_true",
+                   help="freeze even if calibration records are missing or errored; the "
+                        "protocol then records incomplete_calibration: true and the counts")
+    p.add_argument("--gate-exclude", action="append", default=[], metavar="TASK:FAULT",
+                   help="leave this (task, fault_type) cell out of the false-pass gate; it is "
+                        "still reported. Repeatable. Default: none")
     return p.parse_args(argv)
+
+
+def _parse_gate_exclude(values: list[str]) -> list[tuple[str, str]]:
+    out = []
+    for value in values:
+        task, sep, fault = value.partition(":")
+        if not sep or task not in TASKS or fault not in FAULT_TYPES:
+            raise ValueError(f"--gate-exclude {value!r}: expected TASK:FAULT with TASK in "
+                             f"{list(TASKS)} and FAULT in {list(FAULT_TYPES)}")
+        out.append((task, fault))
+    return sorted(set(out))
+
+
+def request_hash_mismatches(cases: list[dict], records: list[dict], judge: str) -> tuple[int, int]:
+    """(mismatched, checked) over records of calibration cases. A missing hash is a mismatch."""
+    task_of = {c["item_id"]: c["task"] for c in cases}
+    checked = [r for r in records if r.get("item_id") in task_of]
+    bad = sum(1 for r in checked if r.get("request_hash") != request_hash(judge, task_of[r["item_id"]]))
+    return bad, len(checked)
+
+
+def completeness(table: list[dict], cases: list[dict], second_records: list[dict]) -> dict:
+    """Per task: Jev n_missing and n_errored (from the table) and second-judge records missing."""
+    second_ids = {r["item_id"] for r in second_records}
+    out: dict[str, dict] = {}
+    for row in table:
+        out.setdefault(row["task"], {"jev_n_missing": row["n_missing"],
+                                     "jev_n_errored": row["n_errored"]})
+    for task, entry in out.items():
+        entry["second_n_missing"] = sum(1 for c in cases
+                                        if c["task"] == task and c["item_id"] not in second_ids)
+    return out
 
 
 def _resolve_input(root: Path, value: str) -> Path:
@@ -196,12 +254,30 @@ def main(argv=None, root: Path = ROOT) -> int:
         print("error: missing input file(s): " + ", ".join(missing), file=sys.stderr)
         return 2
 
+    try:
+        gate_exclude = _parse_gate_exclude(args.gate_exclude)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+
     cases = _read_jsonl(cases_path)
     jev_records = _read_jsonl(jev_path)
     second_records = _read_jsonl(second_path)
+    stale = {judge: request_hash_mismatches(cases, recs, judge)
+             for judge, recs in (("jev", jev_records), ("second", second_records))}
+    if any(bad for bad, _ in stale.values()):
+        print("error: records were made with a request that differs from the current one "
+              f"(Jev: {stale['jev'][0]} of {stale['jev'][1]}, second judge: {stale['second'][0]} "
+              f"of {stale['second'][1]} calibration records have another request_hash); rerun "
+              "those stages with the current protocol. Nothing written.", file=sys.stderr)
+        return EXIT_STALE_REQUEST
     table = threshold_table(cases, jev_records)
+    for row in table:
+        row["gate_false_pass_rate"] = gate_false_pass_rate(row, set(gate_exclude))
     second = second_judge_false_pass(cases, second_records)
-    chosen = choose_thresholds(table)
+    chosen = choose_thresholds(table, set(gate_exclude))
+    complete = completeness(table, cases, second_records)
+    incomplete = any(v for entry in complete.values() for v in entry.values())
 
     seed = DEFAULT_SEED
     manifest = cases_path.with_name("manifest.json")
@@ -212,27 +288,42 @@ def main(argv=None, root: Path = ROOT) -> int:
         print(f"WARNING: no seed in {manifest}; using default {DEFAULT_SEED}", file=sys.stderr)
     cases_sha = hashlib.sha256(cases_path.read_bytes()).hexdigest()
     case_ids = {c["item_id"] for c in cases}
-    models = sorted({r["judge_model_resolved"] for r in jev_records
+    models = sorted({r["judge_model_resolved"] for r in _index(jev_records).values()
                      if r["item_id"] in case_ids and r.get("judge_model_resolved")
                      and not _errored(r)})
-    if len(models) > 1:
-        print(f"WARNING: Jev records disagree on resolved model: {models}", file=sys.stderr)
+    wrong_models = [m for m in models if m != JEV_MODEL]
 
     if chosen is not None and proto.exists():
         print(f"error: {proto} already exists; pass --new-version to write a v2 file "
               f"(nothing written)", file=sys.stderr)
-        return 3
+        return EXIT_PROTOCOL_EXISTS
     out_dir.mkdir(parents=True, exist_ok=True)
-    write_json(out_dir / "calibration.json", {
+    calibration_path = out_dir / "calibration.json"
+    write_json(calibration_path, {
         "grid_high": list(GRID_HIGH), "grid_low": list(GRID_LOW), "max_false_pass": MAX_FALSE_PASS,
+        "gate_exclude": [f"{t}:{f}" for t, f in gate_exclude],
         "chosen": list(chosen) if chosen else None, "calibration_seed": seed,
         "calibration_set_sha256": cases_sha, "jev_model_resolved": models,
+        "completeness": complete, "incomplete_calibration": incomplete,
         "table": table, "second_judge_false_pass": second,
     })
+    if incomplete and not args.allow_incomplete:
+        print(f"error: calibration is incomplete, so no protocol is written: {complete} "
+              "(missing or errored records per task). Rerun the missing or errored items, or "
+              f"pass --allow-incomplete to freeze anyway. Evidence: {calibration_path}",
+              file=sys.stderr)
+        return EXIT_INCOMPLETE
+    if wrong_models:
+        print(f"error: scored Jev records resolve to {wrong_models}, not the pinned {JEV_MODEL}; "
+              f"refusing to freeze. Evidence: {calibration_path}", file=sys.stderr)
+        return EXIT_WRONG_MODEL
     if chosen is None:
         print(f"no (high, low) pair keeps every task's false-pass rate <= {MAX_FALSE_PASS}; "
-              f"no protocol written (see {out_dir / 'calibration.json'})", file=sys.stderr)
-        return 1
+              f"no protocol written (see {calibration_path})", file=sys.stderr)
+        return EXIT_NO_PAIR
+    if incomplete:
+        print(f"WARNING: freezing with incomplete calibration (--allow-incomplete): {complete}",
+              file=sys.stderr)
     high, low = chosen
     chosen_rows = [r for r in table if (r["high"], r["low"]) == chosen]
     proto.parent.mkdir(parents=True, exist_ok=True)
@@ -244,6 +335,9 @@ def main(argv=None, root: Path = ROOT) -> int:
         "counts": {r["task"]: {k: r[k] for k in ("n_known_wrong", "n_false_pass", "n_known_right",
                                                   "n_scored", "n_uncertain", "n_errored", "n_missing")}
                    for r in chosen_rows},
+        "gate_exclude": [f"{t}:{f}" for t, f in gate_exclude],
+        "incomplete_calibration": incomplete,
+        **({"incomplete_counts": complete} if incomplete else {}),
         "frozen_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     })
     print(f"froze high={high} low={low} -> {proto}")

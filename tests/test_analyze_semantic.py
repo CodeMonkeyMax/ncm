@@ -11,7 +11,7 @@ import analyze_semantic
 import judge_jev
 import judge_second
 from audit_sample import build_review_queue, select_audit
-from semantic_protocol import protocol_hash
+from semantic_protocol import JUDGES, TASKS, protocol_hash, request_hash
 from analyze_phase1 import analyze_candidate_pool, bootstrap_mean_interval
 from analyze_semantic import (
     analyze, build_pools, curves, jev_status, judge_resolved_decisions, lexical_from_run,
@@ -389,7 +389,8 @@ def second_record(item, decision):
 def write_fixture_root(root):
     items, jev, lexical = fixture_data()
     by_item = {it["item_id"]: it for it in items}
-    protocol = {"high": E_HIGH, "low": E_LOW, "protocol_hash": protocol_hash(E_HIGH, E_LOW)}
+    protocol = {"high": E_HIGH, "low": E_LOW, "protocol_hash": protocol_hash(E_HIGH, E_LOW),
+                "request_hash": {j: {t: request_hash(j, t) for t in TASKS} for j in JUDGES}}
     (root / "configs" / "phase1").mkdir(parents=True)
     (root / "configs" / "phase1" / "semantic-protocol.json").write_text(json.dumps(protocol), encoding="utf-8")
     cal = root / "runs" / "p14-calibration-v1"
@@ -526,6 +527,46 @@ class EndToEndTests(unittest.TestCase):
             code, err = self.run_main(Path(temporary), change)
         self.assertEqual(code, 2)
         self.assertIn("protocol_hash", err)
+
+    def test_stale_request_hash_in_records_refuses_with_counts(self):
+        for rel in ("p14-jev-pilot-v1", "p14-second-uncertain-v1", "p14-second-audit-v1"):
+            with tempfile.TemporaryDirectory() as temporary:
+                def change(r, rel=rel):
+                    path = r / "runs" / rel / "records.jsonl"
+                    rows = [json.loads(l) for l in path.read_text().splitlines()]
+                    rows[0]["request_hash"] = "0" * 64
+                    path.write_text("".join(json.dumps(x) + "\n" for x in rows))
+                code, err = self.run_main(Path(temporary), change)
+            self.assertEqual(code, 2, rel)
+            self.assertIn("request_hash", err)
+            self.assertIn(": 1 of ", err)
+
+    def test_protocol_request_hash_must_match_current(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            def change(r):
+                path = r / "configs" / "phase1" / "semantic-protocol.json"
+                proto = json.loads(path.read_text())
+                proto["request_hash"]["second"]["wmt14"] = "0" * 64
+                path.write_text(json.dumps(proto))
+            code, err = self.run_main(Path(temporary), change)
+        self.assertEqual(code, 2)
+        self.assertIn("request_hash[second]", err)
+
+    def test_missing_jev_records_refuse_unless_allowed(self):
+        def drop(r):
+            path = r / "runs" / "p14-jev-pilot-v1" / "records.jsonl"
+            rows = path.read_text().splitlines()
+            path.write_text("\n".join(rows[1:]) + "\n")
+        with tempfile.TemporaryDirectory() as temporary:
+            code, err = self.run_main(Path(temporary), drop)
+        self.assertEqual(code, 2)
+        self.assertIn("missing expected items", err)
+        self.assertIn("'xsum': 1", err)
+        with tempfile.TemporaryDirectory() as temporary:
+            code, err = self.run_main(Path(temporary), drop, argv=("--allow-missing",))
+            self.assertEqual(code, 0, err)
+            counts = self.output(Path(temporary))["tasks"]["xsum"]["jev_status_counts"]
+        self.assertEqual(counts["missing"], 1)
 
     def test_wrong_pool_shape_fails_with_task_and_input(self):
         pools = {"xsum": {0: ["a"] * 4, 1: ["a"] * 3}, "wmt14": {0: ["a"] * 4, 1: ["a"] * 4}}

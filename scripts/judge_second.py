@@ -25,7 +25,7 @@ from judge_jev import (
 )
 from semantic_protocol import (
     QUESTION_IDS, SECOND_EFFORT, SECOND_JUDGE_SCHEMA, SECOND_MAX_TOKENS, SECOND_MODEL,
-    decide_jev, decide_second, request_hash, second_judge_messages,
+    decide_jev, decide_second, load_frozen_protocol, request_hash, second_judge_messages,
 )
 
 PROTOCOL_PATH = ROOT / "configs" / "phase1" / "semantic-protocol.json"
@@ -486,13 +486,19 @@ def main(argv=None) -> int:
     if args.group == "calibration":
         items = load_items("calibration", tasks)
     else:
+        # Held-out scoring is gated by the freeze; a dry run only warns.
+        protocol, problem = load_frozen_protocol(protocol_path, "second", tasks)
+        if problem and not args.dry_run:
+            return _fail(f"refusing to judge held-out items: {problem}")
+        if problem:
+            print(f"WARNING: the freeze guard would refuse a real run: {problem}", file=sys.stderr)
         if args.group == "uncertain":
             jev_path = Path(args.jev_records)
-            if not protocol_path.exists():
-                return _fail(f"frozen protocol not found: {protocol_path} (run Task 7 first)")
+            if protocol is None:
+                return _fail(f"no usable frozen protocol at {protocol_path} (run Task 7 first); "
+                             "the uncertain group needs its thresholds")
             if not jev_path.exists():
                 return _fail(f"Jev records not found: {jev_path}")
-            protocol = json.loads(protocol_path.read_text(encoding="utf-8"))
         elif not AUDIT_SAMPLE.exists():
             return _fail(f"audit sample not found: {AUDIT_SAMPLE} (run Task 8 first)")
         lookup = {i["item_id"]: i for i in load_items("pilot", tasks)}

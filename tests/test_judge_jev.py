@@ -390,6 +390,117 @@ class RequestIdTests(unittest.TestCase):
         self.assertAlmostEqual(self.meter.spent_usd, rec["cost_usd"])
 
 
+def frozen_protocol(high=0.7, low=0.3):
+    from semantic_protocol import JUDGES, TASKS, protocol_hash
+    return {"high": high, "low": low, "protocol_hash": protocol_hash(high, low),
+            "request_hash": {j: {t: request_hash(j, t) for t in TASKS} for j in JUDGES}}
+
+
+def pilot_items():
+    return [item(n, task=t, item_id=f"{t}:test:{n // 2}:candidate:{n % 2}", input_id=n // 2,
+                 candidate_rank=n % 2, dedupe_key=f"{t}{n}")
+            for t in ("xsum", "wmt14") for n in range(4)]
+
+
+class JevPatched:
+    """Point judge_jev at a temp root, fake items and a fake client; restore on exit."""
+
+    def __init__(self, root, client=None, pilot=None, calibration=None, protocol=None):
+        self.root = Path(root)
+        self.calls = []
+        stages = {"pilot": pilot if pilot is not None else pilot_items(),
+                  "calibration": calibration if calibration is not None else []}
+
+        def load(stage, tasks, **kw):
+            self.calls.append((stage, tuple(tasks), kw))
+            return [dict(i) for i in stages[stage] if i["task"] in tasks]
+
+        def make():
+            if client is None:
+                raise AssertionError("no client may be built")
+            return client
+
+        proto_path = self.root / "configs" / "phase1" / "semantic-protocol.json"
+        if protocol is not None:
+            proto_path.parent.mkdir(parents=True, exist_ok=True)
+            proto_path.write_text(json.dumps(protocol), encoding="utf-8")
+        self.targets = [("ROOT", self.root), ("load_items", load), ("make_client", make),
+                        ("PROTOCOL_PATH", proto_path)]
+
+    def __enter__(self):
+        self.saved = [(n, getattr(judge_jev, n)) for n, _ in self.targets]
+        for n, v in self.targets:
+            setattr(judge_jev, n, v)
+        return self
+
+    def __exit__(self, *exc):
+        for n, v in self.saved:
+            setattr(judge_jev, n, v)
+
+
+def run_jev(argv):
+    import contextlib
+    import io
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = judge_jev.main(argv)
+    return code, out.getvalue(), err.getvalue()
+
+
+class FreezeGuardCliTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def argv(self, *extra, items="pilot", task="both"):
+        return ["--items", items, "--task", task, "--out", "runs/p14-jev-t", "--cap-usd", "1", *extra]
+
+    def test_pilot_refused_without_protocol_before_loading_or_calling(self):
+        with JevPatched(self.tmp.name) as p:
+            code, out, err = run_jev(self.argv())
+        self.assertEqual(code, 2)
+        self.assertIn("refusing to score held-out pilot items", err)
+        self.assertIn("not found", err)
+        self.assertEqual(p.calls, [])
+        self.assertFalse((Path(self.tmp.name) / "runs").exists())
+
+    def test_pilot_dry_run_warns_and_continues(self):
+        with JevPatched(self.tmp.name):
+            code, out, err = run_jev(self.argv("--dry-run"))
+        self.assertEqual(code, 0)
+        self.assertIn("WARNING: the freeze guard would refuse a real run", err)
+        self.assertIn("items=8", out)
+
+    def test_pilot_refused_on_protocol_or_request_hash_mismatch(self):
+        bad_hash = dict(frozen_protocol(), protocol_hash="deadbeef")
+        stale = frozen_protocol()
+        stale["request_hash"]["jev"]["xsum"] = "0" * 64
+        for proto, task, needle in ((bad_hash, "both", "protocol_hash"),
+                                    (stale, "xsum", "request_hash[jev]"),
+                                    (stale, "both", "request_hash[jev]")):
+            with JevPatched(self.tmp.name, protocol=proto):
+                code, _, err = run_jev(self.argv(task=task))
+            self.assertEqual(code, 2, (task, needle))
+            self.assertIn(needle, err)
+
+    def test_pilot_allowed_with_matching_protocol_for_scored_tasks(self):
+        stale = frozen_protocol()
+        stale["request_hash"]["jev"]["xsum"] = "0" * 64  # xsum not scored here
+        fake = FakeClient(model=JEV_MODEL)
+        with JevPatched(self.tmp.name, client=fake, protocol=stale):
+            code, out, err = run_jev(self.argv(task="wmt14"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(fake.calls, 4)
+        self.assertNotIn("WARNING", err)
+
+    def test_calibration_is_not_gated(self):
+        cases = [item(n, task="wmt14", kind="known_right", fault_type="identity") for n in range(2)]
+        with JevPatched(self.tmp.name, calibration=cases):
+            code, out, err = run_jev(self.argv("--dry-run", items="calibration"))
+        self.assertEqual(code, 0)
+        self.assertNotIn("freeze guard", err)
+
+
 class CliTest(unittest.TestCase):
     def test_out_outside_p14_is_refused(self):
         for bad in ("runs/p13-x", "runs/p12-jev", "elsewhere/p14-x", "runs/other"):

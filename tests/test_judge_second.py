@@ -561,5 +561,79 @@ class ProbeTests(unittest.TestCase):
             self.assertIn("nope.json", err)
 
 
+def frozen_protocol(high=0.7, low=0.3):
+    from semantic_protocol import JUDGES, TASKS, protocol_hash
+    return {"high": high, "low": low, "protocol_hash": protocol_hash(high, low),
+            "request_hash": {j: {t: request_hash(j, t) for t in TASKS} for j in JUDGES}}
+
+
+PILOT = [item(n, task=t, item_id=f"{t}:test:0:candidate:{n}") for t in ("xsum", "wmt14") for n in range(2)]
+
+
+class SecondFreezeGuardTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.proto = self.tmp / "proto.json"
+        self.sample = self.tmp / "sample.jsonl"
+        self.sample.write_text("".join(json.dumps({"item_id": i["item_id"], "task": i["task"],
+                                                   "stratum": "fail", "weight": 1}) + "\n"
+                                       for i in PILOT), encoding="utf-8")
+        self.jev = self.tmp / "jev.jsonl"
+        self.jev.write_text("".join(json.dumps({"item_id": i["item_id"], "p_task_valid": 0.5,
+                                                "p_material_error": 0.5, "error": None}) + "\n"
+                                    for i in PILOT), encoding="utf-8")
+        self.saved = judge_second.AUDIT_SAMPLE
+        judge_second.AUDIT_SAMPLE = self.sample
+        self.addCleanup(setattr, judge_second, "AUDIT_SAMPLE", self.saved)
+
+    def run_group(self, group, *extra):
+        with Patched(self.tmp, None, items=PILOT):
+            return run_main(["--group", group, "--out", "runs/p14-second-t", "--cap-usd", "1",
+                             "--protocol", str(self.proto), "--jev-records", str(self.jev),
+                             "--poll-seconds", "0", *extra])
+
+    def test_held_out_groups_refused_without_valid_freeze(self):
+        stale = frozen_protocol()
+        stale["request_hash"]["second"]["wmt14"] = "0" * 64
+        for proto, needle in ((None, "not found"), (dict(frozen_protocol(), protocol_hash="x"), "protocol_hash"),
+                              (stale, "request_hash[second]")):
+            if proto is None:
+                self.proto.unlink(missing_ok=True)
+            else:
+                self.proto.write_text(json.dumps(proto), encoding="utf-8")
+            for group in ("uncertain", "audit"):
+                code, out, err = self.run_group(group)
+                self.assertEqual(code, 2, (group, needle))
+                self.assertIn("refusing to judge held-out items", err)
+                self.assertIn(needle, err)
+                self.assertFalse((self.tmp / "runs").exists())
+
+    def test_dry_run_warns_but_runs(self):
+        stale = frozen_protocol()
+        stale["request_hash"]["second"]["xsum"] = "0" * 64
+        self.proto.write_text(json.dumps(stale), encoding="utf-8")
+        for group in ("uncertain", "audit"):
+            code, out, err = self.run_group(group, "--dry-run")
+            self.assertEqual(code, 0, err)
+            self.assertIn("WARNING: the freeze guard would refuse a real run", err)
+            self.assertIn("items=4", out)
+
+    def test_valid_freeze_passes_without_warning(self):
+        self.proto.write_text(json.dumps(frozen_protocol()), encoding="utf-8")
+        code, out, err = self.run_group("audit", "--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("WARNING", err)
+
+    def test_calibration_group_is_not_gated(self):
+        with Patched(self.tmp, None):
+            code, out, err = run_main(["--group", "calibration", "--out", "runs/p14-second-t",
+                                       "--cap-usd", "1", "--dry-run",
+                                       "--protocol", str(self.tmp / "missing.json")])
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("freeze guard", err)
+
+
 if __name__ == "__main__":
     unittest.main()

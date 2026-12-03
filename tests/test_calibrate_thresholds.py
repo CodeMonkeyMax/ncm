@@ -23,7 +23,7 @@ def case(task, n, kind, fault):
 def rec(c, tv, me, eq=0.9, **kw):
     r = {"item_id": c["item_id"], "task": c["task"], "p_equivalent": eq, "p_task_valid": tv,
          "p_material_error": me, "error": None, "skip_reason": None,
-         "judge_model_resolved": JEV_MODEL, "request_hash": "x"}
+         "judge_model_resolved": JEV_MODEL, "request_hash": request_hash("jev", c["task"])}
     r.update(kw)
     return r
 
@@ -65,6 +65,20 @@ class ChooseTests(unittest.TestCase):
         self.assertEqual((high, low), (0.6, 0.1))
         best = min(r["uncertain_share"] for r in table)
         self.assertAlmostEqual(row(table, "xsum", high, low)["uncertain_share"], best)
+
+    def test_gate_exclude_only_drops_the_named_cell(self):
+        cases, recs = synthetic()
+        for t in ("xsum", "wmt14"):
+            for i in range(5):
+                c = case(t, 90 + i, "known_wrong", "dropped_clause"); cases.append(c); recs.append(rec(c, 0.99, 0.0))
+        table = threshold_table(cases, recs)
+        self.assertIsNone(choose_thresholds(table))
+        self.assertIsNone(choose_thresholds(table, {("xsum", "dropped_clause")}))  # wmt14 still fails
+        both = {("xsum", "dropped_clause"), ("wmt14", "dropped_clause")}
+        self.assertEqual(choose_thresholds(table, both), (max(GRID_HIGH), min(GRID_LOW)))
+        r = row(table, "xsum", 0.9, 0.1)
+        self.assertEqual(ct.gate_false_pass_rate(r), r["false_pass_rate"])
+        self.assertEqual(ct.gate_false_pass_rate(r, both), 0.0)
 
     def test_returns_none_when_no_pair_meets_limit(self):
         cases, recs = [], []
@@ -175,7 +189,8 @@ class CliTests(unittest.TestCase):
         write_jsonl(self.root / "runs/p14-calibration-set-v1/cases.jsonl", cases)
         write_jsonl(self.root / "runs/p14-jev-calibration-v1/records.jsonl", recs)
         write_jsonl(self.root / "runs/p14-second-calibration-v1/records.jsonl",
-                    [{"item_id": c["item_id"], "decision": "fail", "error": None} for c in cases])
+                    [{"item_id": c["item_id"], "decision": "fail", "error": None,
+                      "request_hash": request_hash("second", c["task"])} for c in cases])
         return cases
 
     def run_cli(self, *args):
@@ -243,9 +258,12 @@ class CliTests(unittest.TestCase):
         with path.open("a", encoding="utf-8") as f:
             for r in extra:
                 f.write(json.dumps(r) + "\n")
-        self.assertEqual(self.run_cli()[0], 0)
+        # The errored and skipped records now make calibration incomplete (F4).
+        self.assertEqual(self.run_cli()[0], ct.EXIT_INCOMPLETE)
+        self.assertEqual(self.run_cli("--allow-incomplete")[0], 0)
         p = json.loads(self.protocol.read_text(encoding="utf-8"))
         self.assertEqual(p["jev_model_resolved"], [JEV_MODEL])
+        self.assertTrue(p["incomplete_calibration"])
 
     def test_seed_fallback_warns(self):
         self.stage()
@@ -271,13 +289,116 @@ class CliTests(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertFalse((self.root / "runs/p13-x").exists())
 
-    def test_disagreeing_models_recorded_with_warning(self):
-        self.stage(models=(JEV_MODEL, "jev-1.15.0"))
+    def test_other_resolved_model_refuses_freeze(self):
+        for models in ((JEV_MODEL, "jev-1.15.0"), ("jev-1.15.0",)):
+            self.stage(models=models)
+            code, msg = self.run_cli()
+            self.assertEqual(code, ct.EXIT_WRONG_MODEL, msg)
+            self.assertIn("jev-1.15.0", msg)
+            self.assertFalse(self.protocol.exists())
+            cal = json.loads((self.root / "runs/p14-calibration-v1/calibration.json").read_text(encoding="utf-8"))
+            self.assertIn("jev-1.15.0", cal["jev_model_resolved"])
+            # --allow-incomplete does not bypass the model check
+            self.assertEqual(self.run_cli("--allow-incomplete")[0], ct.EXIT_WRONG_MODEL)
+
+    def load_jsonl(self, rel):
+        path = self.root / rel
+        return path, [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
+
+    def test_missing_jev_record_refuses_freeze_but_writes_evidence(self):
+        self.stage()
+        path, recs = self.load_jsonl("runs/p14-jev-calibration-v1/records.jsonl")
+        write_jsonl(path, recs[1:])
         code, msg = self.run_cli()
-        self.assertEqual(code, 0)
-        self.assertIn("WARNING", msg)
+        self.assertEqual(code, ct.EXIT_INCOMPLETE)
+        self.assertIn("incomplete", msg)
+        self.assertFalse(self.protocol.exists())
+        cal = json.loads((self.root / "runs/p14-calibration-v1/calibration.json").read_text(encoding="utf-8"))
+        self.assertTrue(cal["incomplete_calibration"])
+        self.assertEqual(cal["completeness"]["xsum"]["jev_n_missing"], 1)
+
+    def test_errored_jev_or_missing_second_record_refuses_freeze(self):
+        self.stage()
+        path, recs = self.load_jsonl("runs/p14-jev-calibration-v1/records.jsonl")
+        recs[-1].update(error="boom", p_task_valid=None, p_material_error=None)
+        write_jsonl(path, recs)
+        self.assertEqual(self.run_cli()[0], ct.EXIT_INCOMPLETE)
+        self.stage()
+        path, recs = self.load_jsonl("runs/p14-second-calibration-v1/records.jsonl")
+        write_jsonl(path, recs[:-2])
+        code, msg = self.run_cli()
+        self.assertEqual(code, ct.EXIT_INCOMPLETE)
+        cal = json.loads((self.root / "runs/p14-calibration-v1/calibration.json").read_text(encoding="utf-8"))
+        self.assertEqual(cal["completeness"]["wmt14"]["second_n_missing"], 2)
+
+    def test_allow_incomplete_records_flag_and_counts(self):
+        self.stage()
+        path, recs = self.load_jsonl("runs/p14-jev-calibration-v1/records.jsonl")
+        write_jsonl(path, recs[1:])
+        self.assertEqual(self.run_cli("--allow-incomplete")[0], 0)
         p = json.loads(self.protocol.read_text(encoding="utf-8"))
-        self.assertEqual(p["jev_model_resolved"], sorted([JEV_MODEL, "jev-1.15.0"]))
+        self.assertTrue(p["incomplete_calibration"])
+        self.assertEqual(p["incomplete_counts"]["xsum"]["jev_n_missing"], 1)
+
+    def test_complete_calibration_records_flag_false(self):
+        self.stage()
+        self.assertEqual(self.run_cli()[0], 0)
+        p = json.loads(self.protocol.read_text(encoding="utf-8"))
+        self.assertFalse(p["incomplete_calibration"])
+        self.assertNotIn("incomplete_counts", p)
+        self.assertEqual(p["gate_exclude"], [])
+
+    def test_stale_request_hash_refuses_and_writes_nothing(self):
+        for rel in ("runs/p14-jev-calibration-v1/records.jsonl",
+                    "runs/p14-second-calibration-v1/records.jsonl"):
+            self.stage()
+            path, recs = self.load_jsonl(rel)
+            recs[0]["request_hash"] = "0" * 64
+            del recs[1]["request_hash"]
+            write_jsonl(path, recs)
+            cal = self.root / "runs/p14-calibration-v1/calibration.json"
+            if cal.exists():
+                cal.unlink()
+            code, msg = self.run_cli()
+            self.assertEqual(code, ct.EXIT_STALE_REQUEST, rel)
+            self.assertIn("2 of 140", msg)
+            self.assertFalse(cal.exists())
+            self.assertFalse(self.protocol.exists())
+
+    def gate_fixture(self):
+        """xsum dropped_clause passes too often at every pair; everything else is clean."""
+        cases, recs = synthetic()
+        for i in range(5):
+            c = case("xsum", 100 + i, "known_wrong", "dropped_clause")
+            cases.append(c)
+            recs.append(rec(c, 0.99, 0.0))
+        write_jsonl(self.root / "runs/p14-calibration-set-v1/cases.jsonl", cases)
+        write_jsonl(self.root / "runs/p14-jev-calibration-v1/records.jsonl", recs)
+        write_jsonl(self.root / "runs/p14-second-calibration-v1/records.jsonl",
+                    [{"item_id": c["item_id"], "decision": "fail", "error": None,
+                      "request_hash": request_hash("second", c["task"])} for c in cases])
+
+    def test_gate_exclude_leaves_cell_out_of_gate_but_reports_it(self):
+        self.gate_fixture()
+        code, _ = self.run_cli()
+        self.assertEqual(code, ct.EXIT_NO_PAIR)  # default: no exclusion, gate fails
+        code, msg = self.run_cli("--gate-exclude", "xsum:dropped_clause")
+        self.assertEqual(code, 0, msg)
+        p = json.loads(self.protocol.read_text(encoding="utf-8"))
+        self.assertEqual(p["gate_exclude"], ["xsum:dropped_clause"])
+        cal = json.loads((self.root / "runs/p14-calibration-v1/calibration.json").read_text(encoding="utf-8"))
+        self.assertEqual(cal["gate_exclude"], ["xsum:dropped_clause"])
+        r = row(cal["table"], "xsum", p["high"], p["low"])
+        self.assertEqual(r["by_fault_type"]["dropped_clause"]["false_pass"], 5)  # still reported
+        self.assertGreater(r["false_pass_rate"], MAX_FALSE_PASS)
+        self.assertEqual(r["gate_false_pass_rate"], 0.0)
+
+    def test_gate_exclude_rejects_unknown_cells(self):
+        self.stage()
+        for bad in ("xsum", "sudoku:dropped_clause", "xsum:typo", "xsum:identity"):
+            code, msg = self.run_cli("--gate-exclude", bad)
+            self.assertEqual(code, ct.EXIT_USAGE, bad)
+        self.assertFalse(self.protocol.exists())
 
 
 if __name__ == "__main__":

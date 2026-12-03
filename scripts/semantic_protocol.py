@@ -2,7 +2,9 @@
 hashes and decision rules for the Jev and second-judge evaluations."""
 import hashlib
 import json
+import math
 import re
+from pathlib import Path
 
 from typesafe_sdk import Noul, NoulCriteria
 
@@ -178,14 +180,52 @@ def request_hash(judge, task):
     raise ValueError(f"unknown judge: {judge!r}")
 
 
+def check_thresholds(high, low):
+    """Raise ValueError unless high and low are finite numbers with low < high."""
+    for name, value in (("high", high), ("low", low)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ValueError(f"threshold {name} must be a finite number, got {value!r}")
+    if low >= high:
+        raise ValueError(f"threshold low ({low}) must be below high ({high})")
+
+
 def protocol_hash(high, low):
+    check_thresholds(high, low)
     return _sha({"requests": {j: {t: request_hash(j, t) for t in TASKS} for j in JUDGES},
                  "high": high, "low": low})
+
+
+# ---- Freeze guard --------------------------------------------------------------
+
+def load_frozen_protocol(path, judge, tasks):
+    """(protocol, problem). problem is None only when the protocol file exists, its
+    thresholds are valid, its protocol_hash equals protocol_hash(high, low) and its
+    request_hash[judge][task] equals the current request_hash(judge, task) for every task."""
+    path = Path(path)
+    if not path.is_file():
+        return None, f"frozen protocol not found: {path} (run calibrate_thresholds.py first)"
+    try:
+        protocol = json.loads(path.read_text(encoding="utf-8"))
+        high, low = protocol["high"], protocol["low"]
+        check_thresholds(high, low)
+    except (ValueError, KeyError, TypeError) as exc:
+        return None, f"{path}: not a usable frozen protocol ({type(exc).__name__}: {exc})"
+    if protocol.get("protocol_hash") != protocol_hash(high, low):
+        return protocol, (f"{path}: protocol_hash does not match protocol_hash(high={high}, "
+                          f"low={low}) computed from the current request definitions; the "
+                          "wording, prompt, schema, model or settings changed after the freeze")
+    recorded = (protocol.get("request_hash") or {}).get(judge) or {}
+    stale = [t for t in tasks if recorded.get(t) != request_hash(judge, t)]
+    if stale:
+        return protocol, (f"{path}: request_hash[{judge}] for task(s) {stale} differs from the "
+                          "current request; this judge's request changed after the freeze")
+    return protocol, None
 
 
 # ---- Decisions ---------------------------------------------------------------
 
 def decide_jev(p_task_valid, p_material_error, high, low):
+    check_thresholds(high, low)
     if p_task_valid <= low or p_material_error >= high:
         return "fail"
     if p_task_valid >= high and p_material_error <= low:

@@ -30,7 +30,8 @@ from typesafe_sdk import (
 from analyze_phase1 import write_json
 from judge_cache import JudgeCache, SpendCapReached, SpendMeter, jev_cost, spent_from_cache
 from semantic_protocol import (
-    JEV_MODEL, QUESTION_IDS, _question_defs, jev_questions, jev_state, request_hash,
+    JEV_MODEL, QUESTION_IDS, _question_defs, jev_questions, jev_state, load_frozen_protocol,
+    request_hash,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,6 +41,7 @@ PILOT_RUNS = {
     "wmt14": ROOT / "runs" / "p13-wmt14-test200-k64-v1",
 }
 PILOT_INPUT_IDS = range(25)
+PROTOCOL_PATH = ROOT / "configs" / "phase1" / "semantic-protocol.json"
 # Conservative: one token per 2 UTF-8 bytes. English BPE averages about 4 bytes
 # per token and German about 3, so this overestimates and never undercounts.
 BYTES_PER_TOKEN = 2
@@ -279,7 +281,15 @@ def _parse(argv):
     p.add_argument("--limit", type=int, default=None, help="score only N items (round-robin over groups)")
     p.add_argument("--split-questions", action="store_true",
                    help="send each question as its own request (probe only)")
+    p.add_argument("--protocol", default=None,
+                   help="frozen protocol checked before pilot scoring "
+                        "(default configs/phase1/semantic-protocol.json)")
     return p.parse_args(argv)
+
+
+def _resolve_input(value: str) -> Path:
+    path = Path(value)
+    return path if path.is_absolute() else ROOT / path
 
 
 def main(argv=None) -> int:
@@ -295,6 +305,14 @@ def main(argv=None) -> int:
         print("--limit must be a positive integer", file=sys.stderr)
         return 2
     tasks = ["xsum", "wmt14"] if args.task == "both" else [args.task]
+    if args.items == "pilot":  # held-out scoring is gated by the freeze; calibration is not
+        protocol_path = _resolve_input(args.protocol) if args.protocol else PROTOCOL_PATH
+        _, problem = load_frozen_protocol(protocol_path, "jev", tasks)
+        if problem and not args.dry_run:
+            print(f"refusing to score held-out pilot items: {problem}", file=sys.stderr)
+            return 2
+        if problem:
+            print(f"WARNING: the freeze guard would refuse a real run: {problem}", file=sys.stderr)
     items = select_items(load_items(args.items, tasks), args.limit)
     cache_name = "cache-split.jsonl" if args.split_questions else "cache.jsonl"
     cache = JudgeCache(out / cache_name)

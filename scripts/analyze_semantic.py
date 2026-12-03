@@ -27,7 +27,7 @@ from analyze_phase1 import _per_candidate_metrics, bootstrap_mean_interval, writ
 from audit_sample import build_review_queue, read_records, reweighted_disagreement
 from calibrate_thresholds import GRID_HIGH, GRID_LOW
 from judge_jev import PILOT_INPUT_IDS, PILOT_RUNS, ROOT, resolve_out
-from semantic_protocol import decide_jev, protocol_hash
+from semantic_protocol import decide_jev, load_frozen_protocol
 
 K_VALUES = (1, 4, 16, 64)
 LEXICAL_KEY = {"xsum": "rougeL", "wmt14": "sentence_chrf"}
@@ -437,6 +437,15 @@ def _fail(message: str) -> int:
     return 2
 
 
+def stale_request_records(records: list[dict], judge: str, protocol: dict) -> tuple[int, int]:
+    """(records whose request_hash differs from the protocol's request_hash[judge][task],
+    records checked). A missing hash or an unknown task is a mismatch."""
+    frozen = (protocol.get("request_hash") or {}).get(judge) or {}
+    bad = sum(1 for r in records
+              if r.get("request_hash") is None or r.get("request_hash") != frozen.get(r.get("task")))
+    return bad, len(records)
+
+
 def _parse(argv, root: Path = ROOT):
     defaults = _defaults(root)
     p = argparse.ArgumentParser(description=__doc__)
@@ -448,6 +457,8 @@ def _parse(argv, root: Path = ROOT):
                       ("jev-calibration-records", "jev_calibration"),
                       ("second-calibration-records", "second_calibration")):
         p.add_argument(f"--{flag}", default=str(defaults[key]))
+    p.add_argument("--allow-missing", action="store_true",
+                   help="analyze even if Jev pilot records miss expected items (they count as not-pass)")
     p.add_argument("--bootstrap-samples", type=int, default=BOOTSTRAP_SAMPLES)
     p.add_argument("--bootstrap-seed", type=int, default=BOOTSTRAP_SEED)
     return p.parse_args(argv)
@@ -487,29 +498,50 @@ def main(argv=None, root: Path = ROOT) -> int:
     for label, path in required:
         if not Path(path).is_file():
             return _fail(f"required input not found: {label}: {path}")
-    protocol = json.loads(Path(args.protocol).read_text(encoding="utf-8"))
+    protocol, problem = load_frozen_protocol(args.protocol, "jev", TASKS)
+    if problem is None:
+        protocol, problem = load_frozen_protocol(args.protocol, "second", TASKS)
+    if protocol is None:
+        return _fail(f"{problem}; refusing to analyze")
     high, low = protocol["high"], protocol["low"]
     calibration = json.loads(Path(args.calibration).read_text(encoding="utf-8"))
     chosen = calibration.get("chosen")
     if chosen is None or not (math.isclose(chosen[0], high) and math.isclose(chosen[1], low)):
         return _fail(f"protocol (high={high}, low={low}) differs from calibration.json "
                      f"chosen={chosen}; refusing to analyze")
-    if protocol.get("protocol_hash") != protocol_hash(high, low):
-        return _fail("protocol_hash in the protocol file does not match protocol_hash(high, low) "
-                     "computed from the current request definitions; refusing to analyze")
+    if problem:
+        return _fail(f"{problem}; refusing to analyze")
 
     def optional(path, loader):
         return loader(Path(path)) if Path(path).is_file() else None
+
+    jev_records = _read_jsonl(args.jev_records)
+    second_uncertain = _read_jsonl(args.second_uncertain)
+    second_audit = optional(args.second_audit, _read_jsonl)
+    stale = {label: stale_request_records(records, judge, protocol)
+             for label, judge, records in (("Jev pilot", "jev", jev_records),
+                                           ("second-judge uncertain", "second", second_uncertain),
+                                           ("second-judge audit", "second", second_audit or []))}
+    if any(bad for bad, _ in stale.values()):
+        counts = ", ".join(f"{label}: {bad} of {total}" for label, (bad, total) in stale.items())
+        return _fail(f"records were made with a request_hash that differs from the frozen "
+                     f"protocol's ({counts}); refusing to analyze")
 
     pools, lexical = load_pilot()
     try:
         validate_pools(pools)
     except AnalysisInputError as exc:
         return _fail(f"pilot pools have the wrong shape: {exc}")
+    have = {r["item_id"] for r in jev_records}
+    missing = {task: sum(1 for ids in pools[task].values() for i in ids if i not in have)
+               for task in TASKS}
+    if any(missing.values()) and not args.allow_missing:
+        return _fail(f"Jev pilot records are missing expected items (per task: {missing}); "
+                     "finish the Jev pilot stage, or pass --allow-missing to analyze anyway")
     analysis = analyze(
-        pools=pools, jev_records=_read_jsonl(args.jev_records),
-        second_uncertain=_read_jsonl(args.second_uncertain),
-        second_audit=optional(args.second_audit, _read_jsonl), lexical=lexical,
+        pools=pools, jev_records=jev_records,
+        second_uncertain=second_uncertain,
+        second_audit=second_audit, lexical=lexical,
         high=high, low=low, bootstrap_samples=args.bootstrap_samples,
         bootstrap_seed=args.bootstrap_seed,
         sample=optional(args.audit_sample, _read_jsonl),

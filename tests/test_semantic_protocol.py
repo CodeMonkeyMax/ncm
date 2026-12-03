@@ -4,7 +4,11 @@ from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import json
+import tempfile
+
 from semantic_protocol import (
+    JUDGES, TASKS, check_thresholds, load_frozen_protocol,
     SECOND_EFFORT, SECOND_MAX_TOKENS,
     DEFAULT_HIGH, DEFAULT_LOW, JEV_MODEL, SECOND_JUDGE_SCHEMA, SECOND_MODEL,
     decide_jev, decide_second, jev_questions, jev_state, protocol_hash,
@@ -33,6 +37,68 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(decide_second(a("yes", "unsure")), "uncertain")
         self.assertEqual(decide_second(a("unsure", "yes")), "fail")
         self.assertEqual(decide_second(a("no", "unsure")), "fail")
+
+
+class ThresholdOrderTests(unittest.TestCase):
+    def test_low_not_below_high_raises(self):
+        for high, low in ((0.3, 0.7), (0.5, 0.5)):
+            with self.assertRaises(ValueError):
+                decide_jev(0.9, 0.1, high, low)
+            with self.assertRaises(ValueError):
+                protocol_hash(high, low)
+        for bad in (None, "0.7", True, float("nan")):
+            with self.assertRaises(ValueError):
+                check_thresholds(bad, 0.3)
+        check_thresholds(0.7, 0.3)
+
+
+def frozen(high=0.7, low=0.3):
+    return {"high": high, "low": low, "protocol_hash": protocol_hash(high, low),
+            "request_hash": {j: {t: request_hash(j, t) for t in TASKS} for j in JUDGES}}
+
+
+class FreezeGuardTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "semantic-protocol.json"
+
+    def guard(self, proto, judge="jev", tasks=TASKS):
+        if proto is not None:
+            self.path.write_text(json.dumps(proto), encoding="utf-8")
+        return load_frozen_protocol(self.path, judge, tasks)
+
+    def test_valid_protocol_passes(self):
+        proto, problem = self.guard(frozen())
+        self.assertIsNone(problem)
+        self.assertEqual(proto["high"], 0.7)
+
+    def test_missing_file_refuses(self):
+        proto, problem = self.guard(None)
+        self.assertIsNone(proto)
+        self.assertIn("not found", problem)
+
+    def test_protocol_hash_mismatch_refuses(self):
+        proto = dict(frozen(), protocol_hash="deadbeef")
+        self.assertIn("protocol_hash", self.guard(proto)[1])
+
+    def test_request_hash_checked_only_for_named_judge_and_tasks(self):
+        proto = frozen()
+        proto["request_hash"]["second"]["wmt14"] = "0" * 64
+        self.assertIsNone(self.guard(proto, "jev")[1])
+        self.assertIsNone(self.guard(proto, "second", ["xsum"])[1])
+        problem = self.guard(proto, "second", ["xsum", "wmt14"])[1]
+        self.assertIn("request_hash[second]", problem)
+        self.assertIn("wmt14", problem)
+        del proto["request_hash"]
+        self.assertIsNotNone(self.guard(proto, "jev")[1])
+
+    def test_bad_thresholds_refuse(self):
+        proto = frozen()
+        proto["low"] = 0.9
+        proto2, problem = self.guard(proto)
+        self.assertIsNone(proto2)
+        self.assertIn("below high", problem)
 
 
 class HashTests(unittest.TestCase):
