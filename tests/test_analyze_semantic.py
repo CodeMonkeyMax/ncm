@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import sys
 import tempfile
@@ -6,6 +8,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import analyze_semantic
+import judge_jev
+import judge_second
+from audit_sample import build_review_queue, select_audit
+from semantic_protocol import protocol_hash
 from analyze_phase1 import analyze_candidate_pool, bootstrap_mean_interval
 from analyze_semantic import (
     analyze, build_pools, curves, jev_status, judge_resolved_decisions, lexical_from_run,
@@ -69,7 +75,7 @@ class PassWithinKTests(unittest.TestCase):
         pools = build_pools(items_for("xsum"))
         self.assertEqual(pools["xsum"][0], [item_id("xsum", 0, r) for r in range(4)])
         records = by_id([jrec("xsum", 0, 0, "fail"), jrec("xsum", 0, 3, "pass")])
-        got = curves("xsum", {0: pools["xsum"][0]}, records, {}, {}, HIGH, LOW, ks=(1, 4),
+        got = curves("xsum", {0: pools["xsum"][0]}, records, {}, None, HIGH, LOW, ks=(1, 4),
                      bootstrap_samples=20)
         self.assertEqual(got["1"]["jev_scored"]["mean"], 0.0)
         self.assertEqual(got["4"]["jev_scored"]["mean"], 1.0)
@@ -81,7 +87,7 @@ class DecisionTests(unittest.TestCase):
         records = by_id([jrec("xsum", 0, r, "unc") for r in range(4)]
                         + [jrec("xsum", 1, 0, "pass")]
                         + [jrec("xsum", 1, r, "fail") for r in range(1, 4)])
-        got = curves("xsum", pools, records, {}, {}, HIGH, LOW, ks=(1, 4), bootstrap_samples=20)
+        got = curves("xsum", pools, records, {}, None, HIGH, LOW, ks=(1, 4), bootstrap_samples=20)
         self.assertEqual(got["4"]["jev_scored"]["mean"], 0.5)
         self.assertEqual(got["4"]["share_pools_with_uncertain"], 0.5)
         self.assertEqual(got["1"]["share_pools_with_uncertain"], 0.5)
@@ -134,7 +140,7 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(statuses[item_id("xsum", 0, 1)], "skipped")
         self.assertEqual(statuses[item_id("xsum", 0, 2)], "uncertain")
         self.assertEqual(statuses[item_id("xsum", 1, 3)], "missing")
-        got = curves("xsum", pools, records, {}, {}, HIGH, LOW, ks=(1, 4), bootstrap_samples=20)
+        got = curves("xsum", pools, records, {}, None, HIGH, LOW, ks=(1, 4), bootstrap_samples=20)
         self.assertEqual(got["4"]["jev_scored"]["mean"], 0.5)
         self.assertEqual(got["4"]["share_pools_with_uncertain"], 0.5)
         self.assertEqual(got["4"]["share_pools_with_errored"], 0.5)
@@ -164,7 +170,7 @@ class OracleAndBootstrapTests(unittest.TestCase):
         pools = build_pools(items_for("xsum", inputs=4))["xsum"]
         records = by_id([jrec("xsum", i, 0, "pass" if i < 2 else "fail") for i in range(4)]
                         + [jrec("xsum", i, r, "fail") for i in range(4) for r in range(1, 4)])
-        got = curves("xsum", pools, records, {}, {}, HIGH, LOW, ks=(4,),
+        got = curves("xsum", pools, records, {}, None, HIGH, LOW, ks=(4,),
                      bootstrap_samples=50, bootstrap_seed=7)
         expected = bootstrap_mean_interval([1.0, 1.0, 0.0, 0.0], 7 + 4 + 1, 50)
         self.assertEqual(got["4"]["jev_scored"]["lower_95"], expected["lower_95"])
@@ -286,16 +292,17 @@ class ReviewTests(unittest.TestCase):
 
 
 class SpendTests(unittest.TestCase):
-    def test_per_judge_and_stage_excluding_reused(self):
+    def test_cache_attempts_counted_once_each_excluding_reused_and_skipped(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             jdir, sdir = root / "p14-jev-pilot-v1", root / "p14-second-audit-v1"
             jdir.mkdir()
             sdir.mkdir()
             jrows = [
+                # item a: errored first attempt, then a successful retry -> two paid attempts
                 {"item_id": "a", "judge": "jev", "input_tokens": 100, "cost_usd": 0.1, "latency_s": 1.0,
-                 "reused_from": None, "skip_reason": None, "error": None},
-                {"item_id": "b", "judge": "jev", "input_tokens": 100, "cost_usd": 0.1, "latency_s": 3.0,
+                 "reused_from": None, "skip_reason": None, "error": "TypeSafeAPIError: 500"},
+                {"item_id": "a", "judge": "jev", "input_tokens": 100, "cost_usd": 0.1, "latency_s": 3.0,
                  "reused_from": None, "skip_reason": None, "error": None},
                 {"item_id": "c", "judge": "jev", "input_tokens": 100, "cost_usd": 0.0, "latency_s": None,
                  "reused_from": "a", "skip_reason": None, "error": None},
@@ -306,13 +313,16 @@ class SpendTests(unittest.TestCase):
                       "cost_usd": 0.5, "batch_id": "b1", "error": None},
                      {"item_id": "b", "judge": "second", "input_tokens": 1000, "output_tokens": 600,
                       "cost_usd": 0.7, "batch_id": "b1", "error": "refusal"}]
-            (jdir / "records.jsonl").write_text("".join(json.dumps(r) + "\n" for r in jrows), encoding="utf-8")
-            (sdir / "records.jsonl").write_text("".join(json.dumps(r) + "\n" for r in srows), encoding="utf-8")
-            got = spend_summary([jdir / "records.jsonl", sdir / "records.jsonl",
-                                 root / "p14-missing" / "records.jsonl"])
+            write_jsonl(jdir / "cache.jsonl", jrows)
+            write_jsonl(sdir / "cache.jsonl", srows)
+            # records.jsonl (final view) must not be what spend reads
+            write_jsonl(jdir / "records.jsonl", [jrows[1]])
+            got = spend_summary([jdir / "cache.jsonl", sdir / "cache.jsonl",
+                                 root / "p14-missing" / "cache.jsonl"])
         jev = got["stages"]["p14-jev-pilot-v1"]
         self.assertEqual(jev["judge"], "jev")
         self.assertEqual(jev["requests"], 2)
+        self.assertEqual(jev["errored_requests"], 1)
         self.assertEqual(jev["input_tokens"], 200)
         self.assertAlmostEqual(jev["cost_usd"], 0.2)
         self.assertEqual(jev["latency_mean_s"], 2.0)
@@ -321,18 +331,248 @@ class SpendTests(unittest.TestCase):
         self.assertEqual((sec["requests"], sec["input_tokens"], sec["output_tokens"]), (2, 2000, 1000))
         self.assertIsNone(sec["latency_mean_s"])
         self.assertAlmostEqual(got["per_judge"]["second"]["cost_usd"], 1.2)
-        self.assertEqual(got["not_available"], [str(root / "p14-missing" / "records.jsonl")])
+        self.assertEqual(got["not_available"], [str(root / "p14-missing" / "cache.jsonl")])
+
+
+class ReviewAgreementAvailabilityTests(unittest.TestCase):
+    def test_no_audit_records_means_agreement_not_available(self):
+        queue = [item_id("xsum", 0, 0)]
+        verdicts = [{"item_id": queue[0], "verdict": "correct", "reviewed_utc": "t"}]
+        out = review_outcomes(queue, verdicts, [], by_id([jrec("xsum", 0, 0, "pass")]), None, HIGH, LOW)
+        self.assertEqual(out["agreed_with_counts"]["status"], "not available")
+        self.assertEqual(out["verdict_counts"], {"correct": 1})
+        self.assertEqual(out["reviewed"], 1)
+        self.assertIsNone(out["items"][0]["agreed_with"])
+
+
+# ---- end-to-end fixture root ---------------------------------------------------------
+
+E_HIGH, E_LOW = 0.7, 0.3
+# kind per (input, rank); same layout for both tasks.
+LAYOUT = {(0, 0): "pass", (0, 1): "fail", (0, 2): "unc", (0, 3): "error",
+          (1, 0): "unc", (1, 1): "fail", (1, 2): "pass", (1, 3): "pass"}
+SECOND_UNCERTAIN = {(0, 2): "pass", (0, 3): "fail", (1, 0): "pass"}
+AUDIT_FLIPS = {(0, 0), (0, 1)}  # xsum items where the audit second judge disagrees with Jev
+
+
+def write_jsonl(path, rows):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+
+def fixture_data():
+    """Records built with the real judge modules' _base_record, so field names are real."""
+    jev, lexical, items = [], {}, []
+    for task in ("xsum", "wmt14"):
+        for (i, r), kind in LAYOUT.items():
+            item = {"item_id": item_id(task, i, r), "task": task, "input_id": i, "candidate_rank": r}
+            items.append(item)
+            rec = judge_jev._base_record(item)
+            p = {"pass": PASS, "fail": FAIL, "unc": UNC}.get(kind)
+            if p:
+                rec.update(p_task_valid=p[0], p_material_error=p[1],
+                           p_equivalent=0.9 if kind == "pass" else 0.1, input_tokens=50,
+                           cost_usd=0.001, latency_s=0.5)
+            else:
+                rec.update(error="boom")
+            jev.append(rec)
+            lexical[item["item_id"]] = 10.0 * (r + 1) + i
+    return items, jev, lexical
+
+
+def second_record(item, decision):
+    rec = judge_second._base_record(item, batch_id="b1")
+    rec.update(decision=decision, input_tokens=1000, output_tokens=200, cost_usd=0.003)
+    return rec
+
+
+def write_fixture_root(root):
+    items, jev, lexical = fixture_data()
+    by_item = {it["item_id"]: it for it in items}
+    protocol = {"high": E_HIGH, "low": E_LOW, "protocol_hash": protocol_hash(E_HIGH, E_LOW)}
+    (root / "configs" / "phase1").mkdir(parents=True)
+    (root / "configs" / "phase1" / "semantic-protocol.json").write_text(json.dumps(protocol), encoding="utf-8")
+    cal = root / "runs" / "p14-calibration-v1"
+    cal.mkdir(parents=True)
+    (cal / "calibration.json").write_text(json.dumps({
+        "chosen": [E_HIGH, E_LOW], "max_false_pass": 0.02, "calibration_set_sha256": "x",
+        "table": [{"high": E_HIGH, "low": E_LOW, "task": "xsum", "n_false_pass": 0}],
+        "second_judge_false_pass": {"xsum": {"all": {"n": 3, "false_pass": 0}}}}), encoding="utf-8")
+    jdir = root / "runs" / "p14-jev-pilot-v1"
+    write_jsonl(jdir / "records.jsonl", jev)
+    retry = dict(jev[3], error="TypeSafeAPIError: retried", cost_usd=0.001)  # earlier failed attempt
+    write_jsonl(jdir / "cache.jsonl", [retry] + jev)
+    unc = [second_record(by_item[item_id(t, i, r)], d)
+           for t in ("xsum", "wmt14") for (i, r), d in SECOND_UNCERTAIN.items()]
+    write_jsonl(root / "runs" / "p14-second-uncertain-v1" / "records.jsonl", unc)
+    write_jsonl(root / "runs" / "p14-second-uncertain-v1" / "cache.jsonl", unc)
+    jev_by_id = {r["item_id"]: r for r in jev}
+    sample = select_audit(jev, lexical, E_HIGH, E_LOW, seed=1, sizes=(5, 5, 5))
+    audit = []
+    for row in sample:
+        status = jev_status(jev_by_id[row["item_id"]], E_HIGH, E_LOW)
+        parts = row["item_id"].split(":")
+        key = (int(parts[2]), int(parts[4]))
+        flip = row["task"] == "xsum" and key in AUDIT_FLIPS
+        audit.append(second_record(by_item[row["item_id"]],
+                                   ({"pass": "fail", "fail": "pass"}[status] if flip else status)))
+    write_jsonl(root / "runs" / "p14-audit-v1" / "sample.jsonl", sample)
+    write_jsonl(root / "runs" / "p14-second-audit-v1" / "records.jsonl", audit)
+    write_jsonl(root / "runs" / "p14-second-audit-v1" / "cache.jsonl", audit)
+    decisions = {r["item_id"]: jev_status(r, E_HIGH, E_LOW) for r in jev}
+    queue = build_review_queue(sample, decisions, by_id(audit))
+    (root / "runs" / "p14-audit-v1" / "queue.json").write_text(json.dumps(queue), encoding="utf-8")
+    write_jsonl(root / "runs" / "p14-review-v1" / "verdicts.jsonl", [
+        {"item_id": item_id("xsum", 0, 0), "verdict": "error", "note": "n", "reviewed_utc": "t"}])
+    return items, lexical, queue
+
+
+class EndToEndTests(unittest.TestCase):
+    def run_main(self, root, mutate=None, argv=()):
+        items, lexical, _ = write_fixture_root(root)
+        if mutate:
+            mutate(root)
+        pools = build_pools(items)
+        names = ("load_pilot", "EXPECTED_INPUTS", "EXPECTED_CANDIDATES", "K_VALUES")
+        saved = {n: getattr(analyze_semantic, n) for n in names}
+        analyze_semantic.load_pilot = lambda tasks=analyze_semantic.TASKS: (pools, lexical)
+        analyze_semantic.EXPECTED_INPUTS, analyze_semantic.EXPECTED_CANDIDATES = (0, 1), 4
+        analyze_semantic.K_VALUES = (1, 4)
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                code = main(["--bootstrap-samples", "20", *argv], root=root)
+        finally:
+            for n, v in saved.items():
+                setattr(analyze_semantic, n, v)
+        return code, err.getvalue()
+
+    def output(self, root):
+        return json.loads((root / "runs" / "p14-semantic-analysis-v1" / "semantic-analysis.json")
+                          .read_text(encoding="utf-8"))
+
+    def test_main_writes_analysis_with_correct_counts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            code, err = self.run_main(root)
+            self.assertEqual(code, 0, err)
+            out = self.output(root)
+        x = out["tasks"]["xsum"]
+        self.assertEqual(x["jev_status_counts"], {"pass": 3, "fail": 2, "uncertain": 2, "errored": 1,
+                                                   "skipped": 0, "missing": 0})
+        self.assertEqual(x["second_uncertain_records"], 3)
+        c1, c4 = x["curves"]["1"], x["curves"]["4"]
+        self.assertEqual(c1["lexical_oracle"]["mean"], 10.5)
+        self.assertEqual(c4["lexical_oracle"]["mean"], 40.5)
+        self.assertEqual(c1["jev_scored"]["mean"], 0.5)      # input 1 rank 0 is uncertain
+        self.assertEqual(c1["judge_resolved"]["mean"], 1.0)  # second judge resolves it to pass
+        self.assertEqual(c1["reference_equivalent"]["mean"], 0.5)
+        self.assertEqual(c4["jev_scored"]["mean"], 1.0)
+        self.assertEqual(c1["share_pools_with_uncertain"], 0.5)
+        self.assertEqual(c4["share_pools_with_uncertain"], 1.0)
+        self.assertEqual(c4["share_pools_with_errored"], 0.5)
+        self.assertTrue(x["threshold_sensitivity"]["neighbours"])
+        self.assertEqual(out["tasks"]["wmt14"]["curves"]["1"]["lexical_oracle"]["mean"], 10.5)
+        self.assertEqual(out["protocol"]["high"], E_HIGH)
+        self.assertTrue(out["calibration"]["jev_false_pass_table"])
+        rw = out["reweighted_disagreement"]
+        self.assertEqual(rw["unweighted"], {"disagreements": 2, "confident": 10})
+        self.assertAlmostEqual(rw["weighted_rate"], 0.2)
+        ro = out["review_outcomes"]
+        self.assertEqual((ro["queued"], ro["reviewed"], ro["unreviewed"]), (2, 1, 1))
+        self.assertEqual(ro["agreed_with_counts"], {"jev": 0, "second": 1, "neither": 0})
+        self.assertEqual(ro["disagreements_left_out_by_cap"], {})
+        spend = out["spend"]
+        jev_stage = spend["stages"]["p14-jev-pilot-v1"]
+        self.assertEqual(jev_stage["requests"], 17)  # 16 records + 1 earlier failed attempt
+        self.assertEqual(jev_stage["errored_requests"], 3)
+        self.assertEqual(spend["stages"]["p14-second-uncertain-v1"]["requests"], 6)
+        self.assertEqual(spend["stages"]["p14-second-audit-v1"]["requests"], 10)
+        self.assertGreater(spend["per_judge"]["second"]["cost_usd"], 0)
+        self.assertIn("p14-jev-calibration-v1", " ".join(spend["not_available"]))
+
+    def test_review_agreement_not_available_without_audit_records(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+
+            def drop_audit(r):
+                (r / "runs" / "p14-second-audit-v1" / "records.jsonl").unlink()
+            code, err = self.run_main(root, drop_audit)
+            self.assertEqual(code, 0, err)
+            ro = self.output(root)["review_outcomes"]
+        self.assertEqual(ro["agreed_with_counts"]["status"], "not available")
+        self.assertEqual(ro["verdict_counts"], {"error": 1})
+        self.assertTrue(all(r["agreed_with"] is None for r in ro["items"]))
+        self.assertEqual(ro["disagreements_left_out_by_cap"]["status"], "not available")
+
+    def test_protocol_must_match_calibration_chosen(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            def change(r):
+                path = r / "runs" / "p14-calibration-v1" / "calibration.json"
+                cal = json.loads(path.read_text())
+                cal["chosen"] = [0.8, E_LOW]
+                path.write_text(json.dumps(cal))
+            code, err = self.run_main(Path(temporary), change)
+        self.assertEqual(code, 2)
+        self.assertIn("differs from calibration.json", err)
+
+    def test_protocol_hash_must_match(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            def change(r):
+                path = r / "configs" / "phase1" / "semantic-protocol.json"
+                proto = json.loads(path.read_text())
+                proto["protocol_hash"] = "deadbeef"
+                path.write_text(json.dumps(proto))
+            code, err = self.run_main(Path(temporary), change)
+        self.assertEqual(code, 2)
+        self.assertIn("protocol_hash", err)
+
+    def test_wrong_pool_shape_fails_with_task_and_input(self):
+        pools = {"xsum": {0: ["a"] * 4, 1: ["a"] * 3}, "wmt14": {0: ["a"] * 4, 1: ["a"] * 4}}
+        with self.assertRaises(analyze_semantic.AnalysisInputError) as caught:
+            analyze_semantic.validate_pools(pools, input_ids=(0, 1), candidates=4)
+        self.assertIn("task xsum, input 1", str(caught.exception))
+        with self.assertRaises(analyze_semantic.AnalysisInputError) as caught:
+            analyze_semantic.validate_pools({"xsum": {0: ["a"] * 4}, "wmt14": {}},
+                                            input_ids=(0, 1), candidates=4)
+        self.assertIn("task xsum", str(caught.exception))
+
+    def test_main_reports_wrong_pool_shape(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            items, lexical, _ = write_fixture_root(root)
+            pools = build_pools([i for i in items if not (i["task"] == "xsum" and i["input_id"] == 1
+                                                          and i["candidate_rank"] == 3)])
+            saved = (analyze_semantic.load_pilot, analyze_semantic.EXPECTED_INPUTS,
+                     analyze_semantic.EXPECTED_CANDIDATES)
+            analyze_semantic.load_pilot = lambda tasks=analyze_semantic.TASKS: (pools, lexical)
+            analyze_semantic.EXPECTED_INPUTS, analyze_semantic.EXPECTED_CANDIDATES = (0, 1), 4
+            err = io.StringIO()
+            try:
+                with contextlib.redirect_stderr(err):
+                    code = main([], root=root)
+            finally:
+                (analyze_semantic.load_pilot, analyze_semantic.EXPECTED_INPUTS,
+                 analyze_semantic.EXPECTED_CANDIDATES) = saved
+        self.assertEqual(code, 2)
+        self.assertIn("task xsum, input 1", err.getvalue())
 
 
 class CliTests(unittest.TestCase):
     def test_refuses_out_outside_runs_p14(self):
-        self.assertEqual(main(["--out", "somewhere/else"]), 2)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(main(["--out", "somewhere/else"]), 2)
 
     def test_missing_required_file_fails_clearly(self):
         with tempfile.TemporaryDirectory() as temporary:
-            code = main(["--out", "runs/p14-semantic-analysis-test",
-                         "--jev-records", str(Path(temporary) / "nope.jsonl")])
+            root = Path(temporary)
+            write_fixture_root(root)
+            (root / "runs" / "p14-jev-pilot-v1" / "records.jsonl").unlink()
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = main([], root=root)
         self.assertEqual(code, 2)
+        self.assertIn("Jev pilot records", err.getvalue())
 
     def test_output_never_uses_the_word_verified(self):
         pools = build_pools(items_for("xsum", inputs=1))["xsum"]
@@ -344,6 +584,9 @@ class CliTests(unittest.TestCase):
         self.assertEqual(result["labels"], {
             "jev_scored": "Jev-scored", "judge_resolved": "judge-resolved",
             "owner_reviewed": "owner-reviewed"})
+        curves_1 = result["tasks"]["xsum"]["curves"]["1"]
+        self.assertEqual(curves_1["lexical_oracle"]["unit"], "metric points (0-100 scale)")
+        self.assertEqual(curves_1["jev_scored"]["unit"], "rate (0-1)")
 
 
 if __name__ == "__main__":
