@@ -8,7 +8,10 @@ from types import SimpleNamespace
 import httpx2
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from typesafe_sdk import TypeSafeAPIConnectionError, TypeSafeAPIError, TypeSafeAuthenticationError
+from typesafe_sdk import (
+    TypeSafeAPIConnectionError, TypeSafeAPIError, TypeSafeAPIResponseValidationError,
+    TypeSafeAuthenticationError, TypeSafeError,
+)
 
 from judge_cache import JudgeCache, SpendCapReached, SpendMeter, spent_from_cache
 import judge_jev
@@ -293,6 +296,98 @@ class ScorerTest(unittest.TestCase):
         self.assertEqual(sorted(i["kind"] for i in picked),
                          ["known_right", "known_right", "known_wrong", "known_wrong"])
         self.assertEqual(len(select_items(items, limit=None)), 10)
+
+    def test_select_items_alternates_tasks_on_real_case_mix(self):
+        cases = calibration_like_cases()
+        picked = select_items(cases, limit=6)
+        tasks = [c["task"] for c in picked]
+        self.assertEqual(tasks.count("xsum"), 3)
+        self.assertEqual(tasks.count("wmt14"), 3)
+        for task in ("xsum", "wmt14"):  # within a task, different (kind, fault) groups first
+            groups = [(c["kind"], c["fault_type"]) for c in picked if c["task"] == task]
+            self.assertEqual(len(set(groups)), 3)
+        self.assertEqual(picked, [c for c in cases if c in picked])  # input order kept
+        every = select_items(cases, limit=14)
+        self.assertEqual(len({(c["task"], c["kind"], c["fault_type"]) for c in every}), 14)
+        self.assertEqual(len(select_items(cases, limit=1000)), len(cases))
+
+
+# Per-cell counts of runs/p14-calibration-set-v1/cases.jsonl (seed 20261202), in the
+# order build_calibration_set emits them: per input, the faults then identity and surface.
+REAL_MIX = {
+    "xsum": {"number_change": 4, "negation_flip": 43, "entity_swap": 40,
+             "borrowed_sentence": 50, "dropped_clause": 5},
+    "wmt14": {"number_change": 23, "negation_flip": 30, "entity_swap": 32,
+              "borrowed_sentence": 50, "dropped_clause": 13},
+}
+
+
+def calibration_like_cases():
+    cases = []
+    for task in ("xsum", "wmt14"):
+        for n in range(50):
+            for fault, count in REAL_MIX[task].items():
+                if n < count:
+                    cases.append({"item_id": f"{task}:calib:{n}:known_wrong:{fault}", "task": task,
+                                  "input_id": n, "kind": "known_wrong", "fault_type": fault})
+            for fault in ("identity", "surface"):
+                cases.append({"item_id": f"{task}:calib:{n}:known_right:{fault}", "task": task,
+                              "input_id": n, "kind": "known_right", "fault_type": fault})
+    return cases
+
+
+class RequestIdTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cache = JudgeCache(Path(self.tmp.name) / "cache.jsonl")
+        self.meter = SpendMeter(cap_usd=10.0)
+
+    def test_missing_request_id_header_is_recorded_not_raised(self):
+        class NoHeader(FakeClient):
+            def system_one(self, **kw):
+                r = super().system_one(**kw)
+
+                class Response:
+                    model, answers, usage = r.model, r.answers, r.usage
+
+                    @property
+                    def request_id(self):
+                        raise TypeSafeError("The response did not include a request ID.")
+                return Response()
+
+        [rec] = score_with_jev([item(1)], NoHeader(), self.cache, self.meter)
+        self.assertIsNone(rec["error"])
+        self.assertIsNone(rec["request_id"])
+        self.assertEqual(rec["p_task_valid"], 0.8)
+        self.assertAlmostEqual(rec["cost_usd"], 100 * 0.042 / 1e6)
+        self.assertAlmostEqual(self.meter.spent_usd, rec["cost_usd"])
+        self.assertIsNotNone(self.cache.get("c1", "jev", request_hash("jev", "xsum")))
+
+    def test_sdk_error_while_parsing_is_malformed_and_billed(self):
+        class BadModel(FakeClient):
+            def system_one(self, **kw):
+                r = super().system_one(**kw)
+
+                class Response:
+                    answers, usage, request_id = r.answers, r.usage, "req"
+
+                    @property
+                    def model(self):
+                        raise TypeSafeError("no model")
+                return Response()
+
+        [rec] = score_with_jev([item(1)], BadModel(), self.cache, self.meter)
+        self.assertIn("malformed", rec["error"])
+        self.assertAlmostEqual(rec["cost_usd"], 100 * 0.042 / 1e6)
+        self.assertAlmostEqual(spent_from_cache(JudgeCache(self.cache.path)), rec["cost_usd"])
+
+    def test_response_validation_error_is_billed_at_estimate(self):
+        exc = TypeSafeAPIResponseValidationError(200, {}, httpx2.Headers(), "answers")
+        [rec] = score_with_jev([item(1)], FakeClient(fail=lambda n: exc), self.cache, self.meter)
+        self.assertIsNotNone(rec["error"])
+        self.assertAlmostEqual(rec["cost_usd"], estimate_cost(item(1)))
+        self.assertAlmostEqual(self.meter.spent_usd, rec["cost_usd"])
 
 
 class CliTest(unittest.TestCase):

@@ -478,5 +478,88 @@ class SelectTests(unittest.TestCase):
             self.assertFalse(out.exists())
 
 
+def calib_item(task, n, kind, fault):
+    return item(n, task=task, item_id=f"{task}:calib:{n}:{kind}:{fault}", kind=kind, fault_type=fault)
+
+
+CALIB = [calib_item(t, n, k, f) for t in ("xsum", "wmt14") for n in range(3)
+         for k, f in (("known_wrong", "negation_flip"), ("known_wrong", "entity_swap"),
+                      ("known_right", "identity"))]
+
+
+class Patched:
+    """Point judge_second's module globals at a temp root and fakes; restore on exit."""
+
+    def __init__(self, root, client=None, items=CALIB):
+        import judge_jev
+        self.targets = [(judge_jev, "ROOT", Path(root)),
+                        (judge_second, "load_items", lambda stage, tasks, **kw: [dict(i) for i in items]),
+                        (judge_second, "make_client", lambda: client)]
+
+    def __enter__(self):
+        self.saved = [(m, n, getattr(m, n)) for m, n, _ in self.targets]
+        for m, n, v in self.targets:
+            setattr(m, n, v)
+        return self
+
+    def __exit__(self, *exc):
+        for m, n, v in self.saved:
+            setattr(m, n, v)
+
+
+def run_main(argv):
+    import contextlib
+    import io
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = judge_second.main(argv)
+    return code, out.getvalue(), err.getvalue()
+
+
+class ProbeTests(unittest.TestCase):
+    def test_limit_dry_run_lists_items_and_sends_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = FakeClient()
+            with Patched(tmp, client):
+                code, out, err = run_main(["--group", "calibration", "--out", "runs/p14-second-probe-t",
+                                           "--cap-usd", "1", "--limit", "4", "--dry-run"])
+            self.assertEqual(code, 0, err)
+            self.assertIn("items=4", out)
+            lines = [l for l in out.splitlines() if l.strip().startswith("item ")]
+            self.assertEqual(len(lines), 4)
+            self.assertEqual(sum("task=wmt14" in l for l in lines), 2)
+            self.assertTrue(all("output_tokens=- stop_reason=- (not sent)" in l for l in lines))
+            self.assertIn(f"SECOND_MAX_TOKENS={SECOND_MAX_TOKENS}", out)
+            self.assertEqual(client.messages.batches.created, [])
+            self.assertFalse((Path(tmp) / "runs").exists())
+
+    def test_probe_result_prints_output_tokens_and_stop_reason(self):
+        def outcome(cid, k):
+            return succeeded(cid, stop="max_tokens", text="{", out=4000) if k == 0 else succeeded(cid, out=321)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            client = FakeClient(outcome, polls_before_end=0)
+            with Patched(tmp, client):
+                code, out, err = run_main(["--group", "calibration", "--out", "runs/p14-second-probe-t",
+                                           "--cap-usd", "1", "--limit", "3", "--poll-seconds", "0"])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(len(client.messages.batches.created[0]), 3)
+            result = out[out.index("wrote "):]  # the listing after the run
+            lines = [l for l in result.splitlines() if l.strip().startswith("item ")]
+            self.assertEqual(len(lines), 3)
+            self.assertEqual(sum("output_tokens=4000 stop_reason=max_tokens" in l for l in lines), 1)
+            self.assertEqual(sum("output_tokens=321 stop_reason=end_turn" in l for l in lines), 2)
+            self.assertIn("max_output_tokens=4000", out)
+            self.assertNotIn("source 0", out)  # ids and sizes only, no text
+
+    def test_protocol_flag_is_used(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with Patched(tmp, FakeClient()):
+                code, _, err = run_main(["--group", "uncertain", "--out", "runs/p14-x", "--cap-usd", "1",
+                                         "--dry-run", "--protocol", str(Path(tmp) / "nope.json")])
+            self.assertEqual(code, 2)
+            self.assertIn("nope.json", err)
+
+
 if __name__ == "__main__":
     unittest.main()

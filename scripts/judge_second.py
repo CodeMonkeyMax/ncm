@@ -20,7 +20,9 @@ from typing import Any
 
 from analyze_phase1 import write_json
 from judge_cache import JudgeCache, SpendCapReached, SpendMeter, second_cost, spent_from_cache
-from judge_jev import BYTES_PER_TOKEN, EstimateExceeded, ROOT, _safe_name, load_items, resolve_out
+from judge_jev import (
+    BYTES_PER_TOKEN, EstimateExceeded, ROOT, _safe_name, load_items, resolve_out, select_items,
+)
 from semantic_protocol import (
     QUESTION_IDS, SECOND_EFFORT, SECOND_JUDGE_SCHEMA, SECOND_MAX_TOKENS, SECOND_MODEL,
     decide_jev, decide_second, request_hash, second_judge_messages,
@@ -424,6 +426,12 @@ def resolve_rows(rows: list[dict], lookup: dict[str, dict]) -> list[dict]:
     return items
 
 
+def make_client():
+    """The live Anthropic client; the SDK reads the key from the environment. Tests replace this."""
+    import anthropic
+    return anthropic.Anthropic()
+
+
 def _parse(argv):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--group", choices=("calibration", "uncertain", "audit"), required=True)
@@ -432,7 +440,31 @@ def _parse(argv):
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--jev-records", default=str(DEFAULT_JEV_RECORDS))
     p.add_argument("--poll-seconds", type=float, default=60)
+    p.add_argument("--limit", type=int, default=None,
+                   help="probe: judge only N items (round-robin over task, then kind/fault)")
+    p.add_argument("--protocol", default=None,
+                   help="frozen protocol (default configs/phase1/semantic-protocol.json)")
     return p.parse_args(argv)
+
+
+def _item_line(item: dict, record: dict | None) -> str:
+    """One probe line: ids and the response size, never any text."""
+    if record is None:
+        tail = "output_tokens=- stop_reason=- (not sent)"
+    else:
+        tail = (f"output_tokens={record.get('output_tokens')} "
+                f"stop_reason={record.get('stop_reason')} error={record.get('error')}")
+    return (f"  item {item['item_id']} task={item['task']} kind={item.get('kind', '-')} "
+            f"fault={item.get('fault_type', '-')} {tail}")
+
+
+def _print_probe(items: list[dict], lookup) -> None:
+    records = [lookup(i) for i in items]
+    for item, record in zip(items, records):
+        print(_item_line(item, record))
+    seen = [r["output_tokens"] for r in records if r and _is_count(r.get("output_tokens"))]
+    print(f"probe: max_output_tokens={max(seen) if seen else '-'} over {len(seen)} answered item(s); "
+          f"SECOND_MAX_TOKENS={SECOND_MAX_TOKENS}")
 
 
 def _fail(message: str) -> int:
@@ -447,17 +479,20 @@ def main(argv=None) -> int:
         return _fail(f"refusing --out {args.out}: must resolve to <repo>/runs/p14-<name>[/...]")
     if not (args.cap_usd >= 0 and math.isfinite(args.cap_usd)):
         return _fail("--cap-usd must be a finite non-negative number")
+    if args.limit is not None and args.limit < 1:
+        return _fail("--limit must be a positive integer")
+    protocol_path = _resolve_protocol(args.protocol)
     tasks = ["xsum", "wmt14"]
     if args.group == "calibration":
         items = load_items("calibration", tasks)
     else:
         if args.group == "uncertain":
             jev_path = Path(args.jev_records)
-            if not PROTOCOL_PATH.exists():
-                return _fail(f"frozen protocol not found: {PROTOCOL_PATH} (run Task 7 first)")
+            if not protocol_path.exists():
+                return _fail(f"frozen protocol not found: {protocol_path} (run Task 7 first)")
             if not jev_path.exists():
                 return _fail(f"Jev records not found: {jev_path}")
-            protocol = json.loads(PROTOCOL_PATH.read_text(encoding="utf-8"))
+            protocol = json.loads(protocol_path.read_text(encoding="utf-8"))
         elif not AUDIT_SAMPLE.exists():
             return _fail(f"audit sample not found: {AUDIT_SAMPLE} (run Task 8 first)")
         lookup = {i["item_id"]: i for i in load_items("pilot", tasks)}
@@ -466,19 +501,25 @@ def main(argv=None) -> int:
         else:
             items = resolve_rows(_read_jsonl(AUDIT_SAMPLE), lookup)
     items = [i for i in items if not i.get("skip_reason")]
+    items = select_items(items, args.limit)
     cache = JudgeCache(out / "cache.jsonl")
     meter = SpendMeter(cap_usd=args.cap_usd, spent_usd=spent_from_cache(cache))
+
+    def latest(i):
+        return cache.latest(i["item_id"], "second", request_hash("second", i["task"]))
+
     cached = sum(1 for i in items if cache.get(i["item_id"], "second", request_hash("second", i["task"])))
     todo = [i for i in items if not cache.get(i["item_id"], "second", request_hash("second", i["task"]))]
     print(f"group={args.group} items={len(items)} cached={cached} to_send={len(todo)} "
           f"worst_case_cost_usd={worst_case_cost(todo):.6f} "
           f"spent_so_far_usd={meter.spent_usd:.6f} cap_usd={args.cap_usd}")
+    if args.limit is not None:
+        _print_probe(items, latest)
     if args.dry_run:
         return 0
 
     out.mkdir(parents=True, exist_ok=True)
-    import anthropic  # key read by the SDK from the environment
-    client = anthropic.Anthropic()
+    client = make_client()
     status = 0
     try:
         records = run_second_judge(items, client, cache, meter, args.poll_seconds, out_dir=out)
@@ -491,7 +532,16 @@ def main(argv=None) -> int:
     tmp.replace(out / "records.jsonl")
     errors = sum(1 for r in records if r["error"])
     print(f"wrote {len(records)} records ({errors} errors) spent_usd={meter.spent_usd:.6f}")
+    if args.limit is not None:
+        _print_probe(items, latest)
     return status
+
+
+def _resolve_protocol(value: str | None) -> Path:
+    if value is None:
+        return PROTOCOL_PATH  # read at call time so tests can point it elsewhere
+    path = Path(value)
+    return path if path.is_absolute() else ROOT / path
 
 
 if __name__ == "__main__":

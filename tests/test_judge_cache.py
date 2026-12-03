@@ -33,6 +33,17 @@ class JudgeCacheTests(unittest.TestCase):
         self.assertEqual(JudgeCache(self.path).get("a", "jev", "h")["decision"], "pass")
         self.assertEqual(self.cache.errors(), [])
 
+    def test_latest_prefers_success_then_latest_error(self):
+        self.assertIsNone(self.cache.latest("a", "jev", "h"))
+        self.cache.put(rec(error="first"))
+        self.cache.put(rec(error="second"))
+        self.assertEqual(self.cache.latest("a", "jev", "h")["error"], "second")
+        self.cache.put(rec(decision="pass"))
+        self.cache.put(rec(error="third"))
+        reloaded = JudgeCache(self.path)
+        self.assertEqual(reloaded.latest("a", "jev", "h")["decision"], "pass")
+        self.assertEqual(reloaded.keys(), [("a", "jev", "h")])
+
     def test_later_error_does_not_hide_success(self):
         self.cache.put(rec(decision="pass"))
         self.cache.put(rec(error="boom"))

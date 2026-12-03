@@ -86,6 +86,15 @@ class JudgeCache:
     def get(self, item_id, judge, request_hash):
         return self._success.get((item_id, judge, request_hash))
 
+    def latest(self, item_id, judge, request_hash):
+        """The latest success for this key, else the latest error, else None."""
+        key = (item_id, judge, request_hash)
+        return self._success.get(key) or self._latest.get(key)
+
+    def keys(self):
+        """(item_id, judge, request_hash) of every key seen, in first-seen order."""
+        return list(self._latest)
+
     def put(self, record):
         key = _key(record)
         cost = record.get("cost_usd")

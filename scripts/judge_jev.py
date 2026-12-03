@@ -20,8 +20,10 @@ from typing import Any
 from typesafe_sdk import (
     TypeSafeAPIConnectionError,
     TypeSafeAPIError,
+    TypeSafeAPIResponseValidationError,
     TypeSafeAPITimeoutError,
     TypeSafeAuthenticationError,
+    TypeSafeError,
     TypeSafePermissionDeniedError,
 )
 
@@ -93,18 +95,24 @@ def _call(client, item: dict[str, Any], split_questions: bool, acc: dict):
         # The call returned, so it was billed. Count it before any parsing can fail.
         try:
             tokens = response.usage.input_tokens
-        except AttributeError:
+        except (AttributeError, TypeSafeError):
             tokens = None
         if isinstance(tokens, int) and not isinstance(tokens, bool) and tokens >= 0:
             acc["tokens"] += tokens
         else:
             acc["unknown_calls"] += 1
         try:
-            acc["ids"].append(response.request_id)
+            # The SDK raises TypeSafeError when the request-id header is absent.
+            request_id = response.request_id
+        except (AttributeError, TypeSafeError):
+            request_id = None
+        if request_id is not None:
+            acc["ids"].append(request_id)
+        try:
             acc["models"].append(response.model)
             for qid in group:
                 probs[qid] = float(response.answers[qid].noul)
-        except (KeyError, AttributeError, ValueError, TypeError) as exc:
+        except (KeyError, AttributeError, ValueError, TypeError, TypeSafeError) as exc:
             raise MalformedResponse(f"{type(exc).__name__}: {exc}") from exc
     return probs
 
@@ -166,6 +174,9 @@ def score_with_jev(items, client, cache: JudgeCache, meter: SpendMeter, *,
             raise
         except RECOVERABLE_ERRORS as exc:
             record["error"] = f"{type(exc).__name__}: {exc}"
+            if isinstance(exc, TypeSafeAPIResponseValidationError):
+                # A success status with a body the SDK could not parse: billed, usage unknown.
+                acc["unknown_calls"] += 1
             exc_id = getattr(exc, "request_id", None)
             if exc_id:
                 acc["ids"].append(exc_id)
@@ -202,19 +213,27 @@ def score_with_jev(items, client, cache: JudgeCache, meter: SpendMeter, *,
     return records
 
 
+def _round_robin(queues: list[list]) -> list:
+    """Interleave queues: first of each, then second of each, and so on."""
+    out: list = []
+    depth = 0
+    while any(depth < len(q) for q in queues):
+        out += [q[depth] for q in queues if depth < len(q)]
+        depth += 1
+    return out
+
+
 def select_items(items: list[dict], limit: int | None) -> list[dict]:
-    """First `limit` items, taken round-robin across (task, kind, fault_type) groups."""
+    """First `limit` items, round-robin across tasks first, then within each task across
+    (kind, fault_type) groups (groups in first-appearance order). Returned in input order."""
     if limit is None:
         return list(items)
-    groups: dict[tuple, list[dict]] = {}
+    by_task: dict[str, dict[tuple, list[dict]]] = {}
     for it in items:
-        groups.setdefault((it["task"], it.get("kind"), it.get("fault_type")), []).append(it)
-    picked: list[dict] = []
-    queues = list(groups.values())
-    while len(picked) < limit and any(queues):
-        for queue in queues:
-            if queue and len(picked) < limit:
-                picked.append(queue.pop(0))
+        by_task.setdefault(it["task"], {}).setdefault(
+            (it.get("kind"), it.get("fault_type")), []).append(it)
+    per_task = [_round_robin(list(groups.values())) for groups in by_task.values()]
+    picked = _round_robin(per_task)[:max(limit, 0)]
     chosen = {id(i) for i in picked}
     return [i for i in items if id(i) in chosen]
 
@@ -244,6 +263,12 @@ def resolve_out(value: str) -> Path | None:
     return resolved if parts and parts[0].startswith("p14-") else None
 
 
+def make_client():
+    """The live TypeSafe client; the SDK reads the key from the environment. Tests replace this."""
+    from typesafe_sdk import TypeSafeClient
+    return TypeSafeClient()
+
+
 def _parse(argv):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--items", choices=("calibration", "pilot"), required=True)
@@ -265,6 +290,9 @@ def main(argv=None) -> int:
         return 2
     if not (args.cap_usd >= 0 and math.isfinite(args.cap_usd)):
         print("--cap-usd must be a finite non-negative number", file=sys.stderr)
+        return 2
+    if args.limit is not None and args.limit < 1:
+        print("--limit must be a positive integer", file=sys.stderr)
         return 2
     tasks = ["xsum", "wmt14"] if args.task == "both" else [args.task]
     items = select_items(load_items(args.items, tasks), args.limit)
@@ -290,11 +318,14 @@ def main(argv=None) -> int:
                f"cached={len(cached)} to_send={len(todo)} estimated_cost_usd={estimate:.6f} "
                f"spent_so_far_usd={meter.spent_usd:.6f} cap_usd={args.cap_usd}")
     print(summary)
+    if args.limit is not None:
+        for i in items:
+            print(f"  item {i['item_id']} task={i['task']} kind={i.get('kind', '-')} "
+                  f"fault={i.get('fault_type', '-')}")
     if args.dry_run:
         return 0
 
-    from typesafe_sdk import TypeSafeClient  # key read by the SDK from the environment
-    client = TypeSafeClient()
+    client = make_client()
     status = 0
     try:
         records = score_with_jev(items, client, cache, meter, payload_dir=out / "payloads",
