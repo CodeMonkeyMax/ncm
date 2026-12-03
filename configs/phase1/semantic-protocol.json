@@ -1,0 +1,52 @@
+{
+  "high": 0.8,
+  "low": 0.2,
+  "protocol_hash": "767ff5895192486969c492cdb5ddefaaa3cfef3a4ae31ba3fc725217242fbfb9",
+  "request_hash": {
+    "jev": {
+      "xsum": "003745d952d0955c2a38a8ca8215a915e7e4af898b8cd44c53a6285f36cdc664",
+      "wmt14": "f9458c04a714f6c5334daf84630ff14f9ddf089f434f3d548306f42dc8051cc7"
+    },
+    "second": {
+      "xsum": "f6b0d1b32a9a4333388f203d7ad9753a4d130a319db23923814ad120df1661a3",
+      "wmt14": "3e267cc14e715a0cd86e2d9d7c1ba1556ecd255d1c8d867b6d9993fe8233c75a"
+    }
+  },
+  "jev_model_resolved": [
+    "jev-1.14.0"
+  ],
+  "second_model": "claude-opus-5-5",
+  "calibration_seed": 20261202,
+  "calibration_set_sha256": "4737604a0fa1a61311cd7e966197dcc65cd164b87f6b9a6930cd105e8b62837d",
+  "counts": {
+    "xsum": {
+      "n_known_wrong": 142,
+      "n_false_pass": 1,
+      "n_known_right": 100,
+      "n_scored": 242,
+      "n_uncertain": 38,
+      "n_errored": 0,
+      "n_missing": 0
+    },
+    "wmt14": {
+      "n_known_wrong": 148,
+      "n_false_pass": 0,
+      "n_known_right": 100,
+      "n_scored": 248,
+      "n_uncertain": 14,
+      "n_errored": 0,
+      "n_missing": 0
+    }
+  },
+  "gate_exclude": [
+    "xsum:dropped_clause"
+  ],
+  "chosen_by": "owner_override",
+  "rule_choice": [
+    0.6,
+    0.4
+  ],
+  "override_reason": "Owner decision 2026-12-03: the 2% gate did not bind (gate false-pass rate 0 for both tasks at all 16 pairs; the only Jev pass of a known-wrong case is the excluded xsum:dropped_clause input 20), so the rule's least-uncertain corner (0.6, 0.4) rests on no evidence. (0.8, 0.2) makes a confident Jev pass mean p_task_valid >= 0.8 and p_material_error <= 0.2.",
+  "incomplete_calibration": false,
+  "frozen_utc": "2026-12-03T08:23:29Z"
+}
