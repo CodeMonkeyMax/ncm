@@ -110,14 +110,14 @@ Dev puzzles 1000-1049, seed 20261112, K=4, `top_k=0`, `top_p=0.95`. Scored with 
 **Repeat:** `p16-sudoku-hard-t2p1-repeat-v1` reproduced all 200 candidate texts, seeds and error fields exactly.
 
 **Notes:**
-- Dev greedy (94%) is higher than test greedy (84.5%), so the dev puzzles are easier than the test puzzles.
+- Dev greedy (94%, 47/50) is higher than test greedy (84.5%). The dev set may be easier, but with 50 puzzles part of the gap may be sampling noise.
 - T=1.5 did best on the dev set (49/50) but did not clear the pre-set margin. It is not tested on held-out data.
 
 ## 6. Out of scope
 
 Phase 2 selectors, more replicates, K=256 and LM1B size comparisons. LM1B (small/medium/large) is the natural Phase 4 test of "inference compute versus model size" but needs a quality measure. It gets its own proposal.
 
-## 7. Owner decisions needed
+## 7. Owner decisions (approved 2026-12-03)
 
 1. Approve P1.6 as scoped (Sudoku medium and hard; WMT14 kept; XSum semantic scoring paused pending the human-label calibration test).
 2. Approve the development set choice (puzzles 1000-1049 of the released files).

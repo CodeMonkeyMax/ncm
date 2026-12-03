@@ -185,6 +185,10 @@ Extend the minimal upstream adapter to produce **K candidates per same fixed inp
 
 **Implementation status (2026-11-13):** `scripts/sample_candidates.py` keeps one model loaded, uses one input per generation call for candidate-isolated RNG, derives each seed from `(base seed, task, input ID, replicate, candidate rank)`, and atomically checkpoints one complete input pool at a time. It retains duplicate, malformed, empty, and errored candidates; references are opened only after generation ends. Validation and held-out test splits are explicit. Greedy outputs matched untouched upstream inference on 50 validation inputs per task; the development calibration and exact-repeat results below freeze one stochastic configuration per task.
 
+**P1.6 status (2026-12-03):** Sudoku medium and hard are done; see the [Phase 1 report](results/phase1-report.md#sudoku-medium-and-hard-p16).
+- **Medium:** greedy solves 97.5%, so it stops under the 95% rule.
+- **Hard:** greedy solves 84.5%. The calibration rule kept T=2.1. The K=64 sweep reaches Oracle@64 of 99.0%, +14.5 points over greedy (95% CI 10.0 to 19.5).
+
 ### P1.2 — Calibrate sampling on development data only
 
 Use a small, fixed **development set** separate from the held-out evaluation subset. Pilot a limited parameter matrix (for example 2 temperatures × 2 candidate-truncation choices), checking:
@@ -251,7 +255,7 @@ Target several independently seeded pools for uncertainty assessment when cost p
 
 ### P1.4a — Semantic correctness track (offline and approval-gated)
 
-**Implementation status (2026-12-03):** Pilot complete for XSum and WMT14 inputs 0-24 under the frozen protocol (`configs/phase1/semantic-protocol.json`); see the [semantic appendix](results/phase1-report.md#semantic-appendix-p14a-pilot-inputs-0-24). WMT14 judging is usable; XSum semantic scoring is not meaningful under the current task question because both judges reject most gold references. The full-pool run (step 3) awaits a separate spend cap. Total API spend so far: $5.01.
+**Implementation status (2026-12-03):** Pilot complete for XSum and WMT14 inputs 0-24 under the frozen protocol (`configs/phase1/semantic-protocol.json`); see the [semantic appendix](results/phase1-report.md#semantic-appendix-p14a-pilot-inputs-0-24). WMT14 judging is usable; XSum semantic scoring is not meaningful under the current task question because both judges reject most gold references. Stage 4 (WMT14 inputs 0-199, approved $15 cap) has run: Jev on all 12,800 candidates, then the second judge on the pruned uncertain set and a 100-item audit. Its analysis waits on one owner-reviewed item. Pilot API spend: $5.01.
 
 Follow [the Jev protocol](semantic-evaluation.md) on saved candidate pools. Keep the NCM checkpoint, stochastic generation, and existing conventional metrics unchanged.
 

@@ -1,6 +1,10 @@
 # Phase 1 Candidate Sampling Report
 
-**Status:** P1.1-P1.4 are complete for the initial held-out sweep on the RTX 3080. No Phase 2 selector or semantic API evaluation was run.
+**Status:** P1.1-P1.4 are complete for the initial held-out sweep on the RTX 3080. P1.6 (Sudoku medium and hard) is complete. The semantic evaluation (P1.4a) is partly complete:
+- the pilot is reported in the appendix;
+- for the full WMT14 stage, judging has run, and the analysis waits on one owner review.
+
+No Phase 2 selector was run.
 
 ## Summary and decision
 
@@ -139,7 +143,7 @@ Design and the rules set in advance: [P1.6 design](../superpowers/specs/2026-12-
 - Released puzzles 1000-1049. None of the puzzles or their solution grids appears in test puzzles 0-199.
 - A rule fixed before sampling kept easy's setting: `temperature=2.1, top_k=0, top_p=0.95`. No alternative solved the required 3 extra dev puzzles at Oracle@4.
 - An exact repeat reproduced all 200 dev candidates.
-- Dev greedy solves 94%, against 84.5% on test, so the dev puzzles are easier than the test puzzles.
+- Dev greedy solves 94% (47/50), against 84.5% on test. The dev set may be easier, but with 50 puzzles part of the gap may be sampling noise.
 
 **Held-out K=64 sweep, hard** (`p16-sudoku-hard-test200-k64-v1`).
 - 12,800 candidates, 0 errors.
@@ -163,6 +167,7 @@ Design and the rules set in advance: [P1.6 design](../superpowers/specs/2026-12-
   - At K=64, 4 candidates are valid grids that change a clue. The rule rejects them.
   - No candidate is a valid, clue-keeping grid that is not the solution.
   - The rule "pick any valid grid that keeps the clues" finds a correct grid in 198/200 pools, the same as the oracle.
+  - To reproduce: `scripts/check_sudoku_selector.py`, which writes `selector-check.json` in the run directory.
 
   This is a property of exactly-checkable puzzles. It is not evidence for natural-language tasks, where no such checker exists. A Phase 2 proposal should treat it as a sanity baseline, not a selector result.
 
