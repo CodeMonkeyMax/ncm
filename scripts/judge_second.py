@@ -416,6 +416,25 @@ def select_uncertain(jev_records: list[dict], high: float, low: float, lookup: d
     return picked
 
 
+def before_first_pass(items: list[dict], jev_records: list[dict], high: float, low: float) -> list[dict]:
+    """Keep uncertain items ranked before the first confident Jev pass of their pool.
+
+    Pass-within-K counts a pool once any of its first K candidates passes. Once Jev passes rank r,
+    the pool passes for every K > r whatever later items say, and items after r are outside any
+    K <= r. So resolving only earlier items leaves every judge-resolved curve unchanged."""
+    first: dict[tuple, int] = {}
+    for rec in jev_records:
+        if rec.get("error") is not None or rec.get("skip_reason"):
+            continue
+        if rec.get("p_task_valid") is None or rec.get("p_material_error") is None:
+            continue
+        if decide_jev(rec["p_task_valid"], rec["p_material_error"], high, low) == "pass":
+            key = (rec["item_id"].split(":", 1)[0], rec["input_id"])
+            first[key] = min(first.get(key, rec["candidate_rank"]), rec["candidate_rank"])
+    return [i for i in items
+            if i["candidate_rank"] < first.get((i["task"], i["input_id"]), float("inf"))]
+
+
 def resolve_rows(rows: list[dict], lookup: dict[str, dict]) -> list[dict]:
     """Audit rows that already hold the text are used as is; others are looked up by item_id."""
     items = []
@@ -447,6 +466,9 @@ def _parse(argv):
     p.add_argument("--task", choices=("xsum", "wmt14", "both"), default="both",
                    help="tasks for the uncertain and audit groups (default both)")
     p.add_argument("--audit-sample", default=str(AUDIT_SAMPLE))
+    p.add_argument("--before-first-pass", action="store_true",
+                   help="uncertain group: only items ranked before their pool's first Jev pass "
+                        "(pass-within-K curves are unchanged)")
     p.add_argument("--poll-seconds", type=float, default=60)
     p.add_argument("--limit", type=int, default=None,
                    help="probe: judge only N items (round-robin over task, then kind/fault)")
@@ -512,7 +534,11 @@ def main(argv=None) -> int:
             return _fail(f"audit sample not found: {args.audit_sample} (run Task 8 first)")
         lookup = {i["item_id"]: i for i in load_items(args.stage, tasks)}
         if args.group == "uncertain":
-            items = select_uncertain(_read_jsonl(jev_path), protocol["high"], protocol["low"], lookup)
+            jev_rows = _read_jsonl(jev_path)
+            jev_rows = [r for r in jev_rows if r["item_id"].split(":", 1)[0] in tasks]
+            items = select_uncertain(jev_rows, protocol["high"], protocol["low"], lookup)
+            if args.before_first_pass:
+                items = before_first_pass(items, jev_rows, protocol["high"], protocol["low"])
         else:
             items = resolve_rows(_read_jsonl(Path(args.audit_sample)), lookup)
     stage_items = [i for i in items if not i.get("skip_reason")]  # the stage's full item set

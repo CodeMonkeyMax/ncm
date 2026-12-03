@@ -277,7 +277,7 @@ def main(argv=None) -> int:
         tasks = ("xsum", "wmt14") if args.task == "both" else (args.task,)
         # keys: every expected item of the stage (all inputs and ranks of the chosen tasks)
         lexical = compute_lexical(tasks, STAGE_INPUT_IDS[args.stage])
-        jev_records = [r for r in jev_records if r.get("task") in tasks]
+        jev_records = [r for r in jev_records if r["item_id"].split(":", 1)[0] in tasks]
         have = {r["item_id"] for r in jev_records}
         missing = Counter(item_id.split(":", 1)[0] for item_id in lexical if item_id not in have)
         if missing and not args.allow_missing:

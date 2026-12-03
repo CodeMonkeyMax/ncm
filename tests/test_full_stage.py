@@ -79,5 +79,43 @@ class OneTaskAnalysisTest(unittest.TestCase):
         self.assertEqual(out["tasks"]["wmt14"]["curves"]["4"]["jev_scored"]["mean"], 1.0)
 
 
+class BeforeFirstPassTest(unittest.TestCase):
+    def _rec(self, input_id, rank, p):
+        return dict(_jev(f"wmt14:test:{input_id}:candidate:{rank}", "wmt14", *p),
+                    input_id=input_id, candidate_rank=rank)
+
+    def test_keeps_only_items_ranked_before_the_first_pass(self):
+        P, U, F = (0.95, 0.05), (0.5, 0.5), (0.05, 0.95)
+        recs = [self._rec(0, 0, U), self._rec(0, 1, F), self._rec(0, 2, P), self._rec(0, 3, U),
+                self._rec(1, 0, U), self._rec(1, 5, U)]  # input 1 has no pass: keep all
+        items = [{"item_id": r["item_id"], "task": "wmt14", "input_id": r["input_id"],
+                  "candidate_rank": r["candidate_rank"]} for r in recs if r["p_task_valid"] == 0.5]
+        kept = judge_second.before_first_pass(items, recs, HIGH, LOW)
+        self.assertEqual([i["item_id"] for i in kept],
+                         ["wmt14:test:0:candidate:0", "wmt14:test:1:candidate:0",
+                          "wmt14:test:1:candidate:5"])
+
+    def test_pruning_leaves_judge_resolved_curves_unchanged(self):
+        from analyze_semantic import curves
+        P, U, F = (0.95, 0.05), (0.5, 0.5), (0.05, 0.95)
+        layout = {0: [U, F, P, U], 1: [U, U, F, F], 2: [F, U, P, U]}
+        recs = [self._rec(i, r, p) for i, ps in layout.items() for r, p in enumerate(ps)]
+        pools = {i: [f"wmt14:test:{i}:candidate:{r}" for r in range(4)] for i in layout}
+        unc = [r for r in recs if r["p_task_valid"] == 0.5]
+        second_all = {r["item_id"]: {"item_id": r["item_id"], "task": "wmt14", "decision": "pass",
+                                     "error": None} for r in unc}
+        items = [{"item_id": r["item_id"], "task": "wmt14", "input_id": r["input_id"],
+                  "candidate_rank": r["candidate_rank"]} for r in unc]
+        kept = {i["item_id"] for i in judge_second.before_first_pass(items, recs, HIGH, LOW)}
+        second_kept = {k: v for k, v in second_all.items() if k in kept}
+        jev = {r["item_id"]: r for r in recs}
+        lex = {r["item_id"]: 1.0 for r in recs}
+        a = curves("wmt14", pools, jev, second_all, lex, HIGH, LOW, (1, 2, 4), 50, 1)
+        b = curves("wmt14", pools, jev, second_kept, lex, HIGH, LOW, (1, 2, 4), 50, 1)
+        for k in ("1", "2", "4"):
+            self.assertEqual(a[k]["judge_resolved"], b[k]["judge_resolved"])
+        self.assertLess(len(second_kept), len(second_all))
+
+
 if __name__ == "__main__":
     unittest.main()
