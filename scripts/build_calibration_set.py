@@ -98,7 +98,7 @@ def negation_flip(row: dict, rows: list[dict], rng: random.Random) -> tuple[str 
         if aux.group() in {"has", "have", "had"} and not PARTICIPLE.match(text, aux.end()):
             continue
         end = aux.end()
-        previous = re.search(r"(should|must|may|might|shall)\s+$", text[: aux.start()])
+        previous = re.search(r"\b(should|must|may|might|shall)\s+$", text[: aux.start()])
         if previous and aux.group() == "have":
             end = previous.end(1)
         return text[:end] + " not" + text[end:], ""
