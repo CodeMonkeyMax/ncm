@@ -34,7 +34,7 @@ _VALID_FALSE = {
     "xsum": "`candidate` misses the main point of `source`, is about a different topic, is "
             "unreadable, or ignores `instructions` (for example it is a copied fragment of "
             "`source` that says nothing useful).",
-    "wmt14": "`candidate` is not English, omits or adds a significant part of the German "
+    "wmt14": "`candidate` is not English, omits a significant part of the German "
              "`source`, or is unreadable, so a reader would get the wrong message.",
 }
 
@@ -62,7 +62,7 @@ def _question_defs(task):
                             "does not support, or change a number, entity, negation, or "
                             "causal direction compared with `source`?",
             "true": "`candidate` contains a claim that is absent from or contradicted by "
-                    "`source`, or it changes a number, a person or place, a negation, or "
+                    "`source`, or it changes a number, a person, organisation, place, date or other named entity, a negation, or "
                     "who caused what.",
             "false": "`candidate` states only facts found in `source`, with numbers, "
                      "entities, negations, and causes unchanged.",
@@ -137,12 +137,19 @@ SECOND_JUDGE_SCHEMA = {
 }
 
 
+def _question_block(d):
+    return (f"{d['instructions']}
+   Answer yes when: {d['true']}
+"
+            f"   Answer no when: {d['false']}")
+
+
 def _second_template(task):
     defs = _question_defs(task)
-    return _SECOND_PROMPT.replace("{task_name}", _TASK_NAMES[task]).replace(
-        "{q_equivalent}", defs["equivalent"]["instructions"]).replace(
-        "{q_task_valid}", defs["task_valid"]["instructions"]).replace(
-        "{q_material_error}", defs["material_error"]["instructions"])
+    text = _SECOND_PROMPT.replace("{task_name}", _TASK_NAMES[task])
+    for qid in QUESTION_IDS:
+        text = text.replace("{q_%s}" % qid, _question_block(defs[qid]))
+    return text
 
 
 def second_judge_messages(item):
@@ -163,7 +170,8 @@ def request_hash(judge, task):
     """Cache key: everything sent except the item and thresholds."""
     if judge == "jev":
         return _sha({"judge": "jev", "model": JEV_MODEL, "task": task,
-                     "questions": _question_defs(task)})
+                     "questions": _question_defs(task),
+                     "state_keys": list(_STATE_KEYS)})
     if judge == "second":
         _question_defs(task)  # validates task
         return _sha({"judge": "second", "model": SECOND_MODEL, "task": task,

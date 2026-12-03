@@ -52,6 +52,18 @@ class HashTests(unittest.TestCase):
             self.assertNotEqual(request_hash("second", "xsum"), base)
         self.assertEqual(request_hash("second", "xsum"), base)
 
+    def test_jev_hash_depends_on_state_keys(self):
+        base = request_hash("jev", "xsum")
+        with mock.patch("semantic_protocol._STATE_KEYS", ("task", "source", "candidate")):
+            self.assertNotEqual(request_hash("jev", "xsum"), base)
+        self.assertEqual(request_hash("jev", "xsum"), base)
+
+    def test_second_prompt_includes_criteria(self):
+        q = jev_questions("wmt14")["material_error"]
+        text = second_judge_messages(dict(ITEM, task="wmt14"))[0]["content"]
+        self.assertIn(q.criteria["true"], text)
+        self.assertIn(q.criteria["false"], text)
+
     def test_unknown_judge_or_task_rejected(self):
         with self.assertRaises(ValueError):
             request_hash("other", "xsum")
@@ -88,6 +100,7 @@ class PayloadTests(unittest.TestCase):
         item = dict(ITEM, source="has {reference} inside", reference="REFTEXT")
         text = second_judge_messages(item)[0]["content"]
         self.assertIn("has {reference} inside", text)
+        self.assertIn("REFTEXT", text)
 
     def test_schema_shape(self):
         self.assertFalse(SECOND_JUDGE_SCHEMA["additionalProperties"])
