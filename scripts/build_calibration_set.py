@@ -120,8 +120,23 @@ def _stem(token: str) -> str:
     return re.sub(r"s$", "", token.lower())
 
 
+EQUIVALENT_ENTITY_GROUPS = (
+    {"US", "USA", "U.S.", "United States", "America", "American", "Americans", "States", "US State"},
+    {"UK", "U.K.", "Britain", "British", "United Kingdom"},
+    {"EU", "European Union", "Europe", "European"},
+)
+_GROUPS_FOLDED = tuple({e.lower() for e in group} for group in EQUIVALENT_ENTITY_GROUPS)
+
+
+def _same_group(a: str, b: str) -> bool:
+    x, y = a.lower(), b.lower()
+    return any(x in group and y in group for group in _GROUPS_FOLDED)
+
+
 def _near_duplicate(a: str, b: str) -> bool:
     x, y = a.lower(), b.lower()
+    if _same_group(a, b):
+        return True
     if x in y or y in x:
         return True
     return bool({_stem(t) for t in x.split()} & {_stem(t) for t in y.split()})

@@ -181,5 +181,12 @@ class CalibrationSetTests(unittest.TestCase):
             self.assertEqual(case["candidate"], expected)
 
 
+    def test_entity_swap_rejects_same_referent_synonyms(self):
+        row = {"input_id": 0, "source": "s", "reference": "A majority of American governments passed new laws."}
+        other = {"input_id": 1, "source": "x", "reference": "Officials in the United States said it was fine."}
+        cases = make_cases("xsum", [row, other], 7)
+        self.assertEqual([c for c in cases if c["input_id"] == 0 and c["fault_type"] == "entity_swap"], [])
+
+
 if __name__ == "__main__":
     unittest.main()
