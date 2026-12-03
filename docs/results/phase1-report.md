@@ -188,10 +188,11 @@ Share of the 200 input pools with at least one pass among the first K candidates
 | 64 | 59.87 | 0.390 (0.320-0.460) | 0.605 (0.535-0.670) | 0.475 (0.405-0.545) | 0.855 |
 
 - **Jev decisions** over 12,800 candidates: 674 pass, 9,247 fail, 2,879 uncertain, 0 errors, 0 missing.
-- **The lexical-oracle column was checked independently.** It equals the [WMT14 table](#wmt14) above (43.862, 51.309, 56.208, 59.870), which `analyze_phase1.py` computed from the candidate pools by a separate code path.
+- **The lexical-oracle column was checked independently.** Rescoring the raw candidate and reference files directly with `sacrebleu` reproduced every value exactly (43.862, 51.309, 56.208, 59.870). These also equal the [WMT14 table](#wmt14) above.
+- **The full-stage records reproduce the pilot.** Restricted to inputs 0-24, they give every pilot value in the four curves exactly (`runs/p14-semantic-analysis-full-check-0to24`). So pruning and reusing pilot results changed nothing on the pilot inputs.
 - **Judge-resolved items were pruned.** The second judge scored only the Jev-uncertain items ranked before their pool's first confident Jev pass: 1,486 of 2,879. A later item cannot change any pass-within-K value, because the pool already passes from that rank on (commit `62f7cfc`; a test confirms the curves are unchanged). Of the 1,486: 355 pass, 1,107 fail, 24 uncertain, 0 errors.
 - **Reading the curves.** Semantic pass-within-K rises steadily with K. At K=64, 39% of pools contain a candidate Jev alone accepts, and 61% when the second judge resolves Jev's uncertain items. Most pools (86%) still hold at least one item that neither judge resolved. Uncertain items count as not-pass, so these curves are lower bounds under the protocol.
-- **Pilot comparison.** The pilot (inputs 0-24) gave 0.28 Jev-scored and 0.40 judge-resolved at K=64. The full-stage values are inside the pilot's wide intervals.
+- **Pilot comparison.** The pilot (inputs 0-24) gave 0.28 (0.12-0.48) Jev-scored and 0.40 (0.20-0.60) judge-resolved at K=64. The full-stage Jev-scored value (0.39) is inside the pilot interval. The judge-resolved value (0.605) is just above it, so the first 25 inputs were somewhat harder than the 200 as a whole.
 
 ### Judge error
 
