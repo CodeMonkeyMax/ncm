@@ -1,9 +1,11 @@
 import sys
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from semantic_protocol import (
+    SECOND_EFFORT, SECOND_MAX_TOKENS,
     DEFAULT_HIGH, DEFAULT_LOW, JEV_MODEL, SECOND_JUDGE_SCHEMA, SECOND_MODEL,
     decide_jev, decide_second, jev_questions, jev_state, protocol_hash,
     request_hash, second_judge_messages,
@@ -40,6 +42,15 @@ class HashTests(unittest.TestCase):
         self.assertNotEqual(request_hash("jev", "xsum"), request_hash("second", "xsum"))
         self.assertNotEqual(protocol_hash(0.7, 0.3), protocol_hash(0.8, 0.3))
         self.assertEqual(protocol_hash(DEFAULT_HIGH, DEFAULT_LOW), protocol_hash(0.7, 0.3))
+
+    def test_second_hash_depends_on_effort_and_max_tokens(self):
+        self.assertEqual((SECOND_EFFORT, SECOND_MAX_TOKENS), ("medium", 4000))
+        base = request_hash("second", "xsum")
+        with mock.patch("semantic_protocol.SECOND_EFFORT", "high"):
+            self.assertNotEqual(request_hash("second", "xsum"), base)
+        with mock.patch("semantic_protocol.SECOND_MAX_TOKENS", 5000):
+            self.assertNotEqual(request_hash("second", "xsum"), base)
+        self.assertEqual(request_hash("second", "xsum"), base)
 
     def test_unknown_judge_or_task_rejected(self):
         with self.assertRaises(ValueError):

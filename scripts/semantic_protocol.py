@@ -10,6 +10,8 @@ JEV_MODEL = "jev-1.14.0"
 SECOND_MODEL = "claude-opus-5-5"
 DEFAULT_HIGH = 0.7
 DEFAULT_LOW = 0.3
+SECOND_EFFORT = "medium"
+SECOND_MAX_TOKENS = 4000
 
 TASKS = ("xsum", "wmt14")
 JUDGES = ("jev", "second")
@@ -165,6 +167,7 @@ def request_hash(judge, task):
     if judge == "second":
         _question_defs(task)  # validates task
         return _sha({"judge": "second", "model": SECOND_MODEL, "task": task,
+                     "effort": SECOND_EFFORT, "max_tokens": SECOND_MAX_TOKENS,
                      "prompt": _second_template(task), "schema": SECOND_JUDGE_SCHEMA})
     raise ValueError(f"unknown judge: {judge!r}")
 
