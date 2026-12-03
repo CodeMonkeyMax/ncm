@@ -583,6 +583,21 @@ class MainTest(unittest.TestCase):
         self.assertEqual(recs[0]["skip_reason"], "generation_error")
         self.assertEqual(len(recs), 5)
 
+    def test_failed_rebuild_does_not_mask_the_original_error(self):
+        fake = FakeClient(model=JEV_MODEL,
+                          fail=lambda n: TypeSafeAuthenticationError(401, "nope", httpx2.Headers()))
+        with JevPatched(self.root, client=fake, calibration=self.cases) as p:
+            original = judge_jev.load_items
+
+            def load(stage, tasks, ids_only=False):
+                if ids_only:
+                    raise ValueError("rebuild failed")
+                return original(stage, tasks)
+            judge_jev.load_items = load
+            with self.assertRaises(TypeSafeAuthenticationError):
+                run_jev(["--items", "calibration", "--task", "both", "--out", "runs/p14-jev-cal-t",
+                         "--cap-usd", "1"])
+
     def test_limit_must_be_positive(self):
         self.assertEqual(self.jev("--task", "both", "--limit", "0", dry=True)[0], 2)
 

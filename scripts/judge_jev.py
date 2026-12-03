@@ -360,7 +360,10 @@ def main(argv=None) -> int:
         records = exc.records
         status = 3 if isinstance(exc, SpendCapReached) else 4
     except BaseException:
-        _write_stage(args, out, cache)  # keep the stage view in step with what was billed
+        try:  # keep the stage view in step with what was billed, without masking the error
+            _write_stage(args, out, cache)
+        except Exception as rebuild_error:
+            print(f"WARNING: stage records not rebuilt: {rebuild_error!r}", file=sys.stderr)
         raise
     print(f"this run: {len(records)} records ({sum(1 for r in records if r['error'])} errors)")
     _write_stage(args, out, cache)
