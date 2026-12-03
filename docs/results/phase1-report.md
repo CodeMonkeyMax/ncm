@@ -1,8 +1,9 @@
 # Phase 1 Candidate Sampling Report
 
-**Status:** P1.1-P1.4 are complete for the initial held-out sweep on the RTX 3080. P1.6 (Sudoku medium and hard) is complete. The semantic evaluation (P1.4a) is partly complete:
-- the pilot is reported in the appendix;
-- for the full WMT14 stage, judging has run, and the analysis waits on one owner review.
+**Status:** P1.1-P1.4 are complete for the initial held-out sweep on the RTX 3080. P1.6 (Sudoku medium and hard) is complete. The semantic evaluation (P1.4a) is complete for WMT14:
+- the pilot (inputs 0-24, both tasks) is reported in the appendix;
+- the full WMT14 stage (inputs 0-199) is reported in [its own section](#semantic-evaluation-wmt14-full-stage-p14a-stage-4-inputs-0-199);
+- XSum semantic scoring is paused; a test against human factuality labels is approved.
 
 No Phase 2 selector was run.
 
@@ -171,9 +172,69 @@ Design and the rules set in advance: [P1.6 design](../superpowers/specs/2026-12-
 
   This is a property of exactly-checkable puzzles. It is not evidence for natural-language tasks, where no such checker exists. A Phase 2 proposal should treat it as a sanity baseline, not a selector result.
 
+## Semantic evaluation: WMT14 full stage (P1.4a stage 4, inputs 0-199)
+
+**Status:** Complete, 2026-12-03. Same frozen protocol as the pilot (`protocol_hash` `767ff5895192…`, thresholds (0.8, 0.2)), same judges, same labels. Analysis: `runs/p14-semantic-analysis-full-v1/semantic-analysis.json`, 5,000 input-level bootstrap resamples, seed `20261112`. XSum was not scored at this stage (see the [XSum limitation](#xsum-task-validity-limitation)).
+
+### Pass-within-K
+
+Share of the 200 input pools with at least one pass among the first K candidates, with 95% intervals. The lexical oracle is best-of-first-K sentence chrF.
+
+| K | Lexical oracle | Jev-scored | Judge-resolved | Reference-equivalent | Pools with an uncertain item |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 43.86 | 0.035 (0.010-0.060) | 0.135 (0.090-0.185) | 0.060 (0.030-0.095) | 0.265 |
+| 4 | 51.31 | 0.125 (0.080-0.170) | 0.310 (0.245-0.375) | 0.170 (0.120-0.220) | 0.510 |
+| 16 | 56.21 | 0.250 (0.195-0.310) | 0.515 (0.445-0.585) | 0.355 (0.290-0.420) | 0.745 |
+| 64 | 59.87 | 0.390 (0.320-0.460) | 0.605 (0.535-0.670) | 0.475 (0.405-0.545) | 0.855 |
+
+- **Jev decisions** over 12,800 candidates: 674 pass, 9,247 fail, 2,879 uncertain, 0 errors, 0 missing.
+- **The lexical-oracle column was checked independently.** It equals the [WMT14 table](#wmt14) above (43.862, 51.309, 56.208, 59.870), which `analyze_phase1.py` computed from the candidate pools by a separate code path.
+- **Judge-resolved items were pruned.** The second judge scored only the Jev-uncertain items ranked before their pool's first confident Jev pass: 1,486 of 2,879. A later item cannot change any pass-within-K value, because the pool already passes from that rank on (commit `62f7cfc`; a test confirms the curves are unchanged). Of the 1,486: 355 pass, 1,107 fail, 24 uncertain, 0 errors.
+- **Reading the curves.** Semantic pass-within-K rises steadily with K. At K=64, 39% of pools contain a candidate Jev alone accepts, and 61% when the second judge resolves Jev's uncertain items. Most pools (86%) still hold at least one item that neither judge resolved. Uncertain items count as not-pass, so these curves are lower bounds under the protocol.
+- **Pilot comparison.** The pilot (inputs 0-24) gave 0.28 Jev-scored and 0.40 judge-resolved at K=64. The full-stage values are inside the pilot's wide intervals.
+
+### Judge error
+
+**Audit of confident Jev verdicts.** A stratified sample of 100 confident verdicts (seed `20261203`: 50 low-lexical passes, 25 other passes, 25 fails) went to the second judge. It disagreed on 1, in the low-lexical-pass stratum, with 0 errors and 0 uncertain. Reweighted by stratum size (138 low-lexical passes out of 9,921 confident verdicts), the disagreement rate is 0.03%.
+
+**Owner review (owner-reviewed).** The owner reviewed the one disagreement blind:
+
+- `wmt14:test:81:candidate:33` (Jev pass, second judge fail): owner verdict **can't tell**. The owner's note: "the people" and "they" do not mean quite the same thing, but the candidate is not clearly wrong.
+
+A "can't tell" verdict supports neither judge, so the adjusted confident-error estimate is not available for this stage. The pilot estimate (2.0% per judge, n=2) remains the only one.
+
+### Threshold sensitivity
+
+Jev-scored pass-within-K at K=64 when one threshold moves one grid step:
+
+| (high, low) | K=64 | Pools with uncertain |
+|---|---:|---:|
+| (0.8, 0.2) frozen | 0.390 | 0.855 |
+| (0.7, 0.2) | 0.450 | 0.820 |
+| (0.9, 0.2) | 0.300 | 0.890 |
+| (0.8, 0.1) | 0.255 | 0.910 |
+| (0.8, 0.3) | 0.435 | 0.795 |
+
+A one-step change moves the K=64 value by up to 0.135. The shape of the curve does not change: it rises with K at every neighbour.
+
+### Spend
+
+| Stage | Judge | Requests | Cost (USD) |
+|---|---|---:|---:|
+| All 12,800 candidates | Jev | 12,025 (+775 duplicate texts reused) | 0.37 |
+| Uncertain resolution | second | 1,316 new (+170 reused from the pilot) | 8.98 |
+| Audit | second | 100 | 0.51 |
+| **Stage 4, new spend** | | | **9.87** |
+
+The owner approved a $15 cap for stage 4. The analysis file lists the uncertain stage at $10.46 because it includes the $1.48 pilot batch whose results were reused; that $1.48 was billed once, in the pilot. Project API spend to date: $5.01 (pilot) + $9.87 = **$14.88**.
+
+### Decision
+
+WMT14 judging at full scale agrees with the pilot. Calibrated false passes are near zero, the audited disagreement rate is small, and semantic pass-within-K grows with K. For a Phase 2 selector on WMT14, the realistic target is between the Jev-scored and judge-resolved curves: about 0.39 to 0.61 of pools at K=64, against about 0.04 to 0.14 for a single sample. A large uncertain share remains, so a selector that relies on Jev alone will miss many acceptable candidates.
+
 ## Semantic appendix: P1.4a pilot (inputs 0-24)
 
-**Status:** Stages 1-3 (calibration, pilot, second judge, owner review) are complete for XSum and WMT14 inputs 0-24, all 64 candidates each (3,200 items). The full 200-input run (stage 4) has not been run and needs a separate cap. Sudoku keeps its deterministic checker and is not part of this appendix.
+**Status:** Stages 1-3 (calibration, pilot, second judge, owner review) are complete for XSum and WMT14 inputs 0-24, all 64 candidates each (3,200 items). The full 200-input WMT14 run (stage 4) is reported in [its own section](#semantic-evaluation-wmt14-full-stage-p14a-stage-4-inputs-0-199). Sudoku keeps its deterministic checker and is not part of this appendix.
 
 Labels in this section: **Jev-scored** (Jev's decision alone), **judge-resolved** (Jev, with Jev-uncertain items replaced by a confident second-judge decision), **owner-reviewed** (the owner's blind verdict). None of these is "verified". That word stays reserved for Sudoku's checker.
 
@@ -274,4 +335,4 @@ The analysis spend table omits two second-round probe runs (`p14-jev-probe-v2`, 
 
 ### Decision
 
-The semantic pilot supports using judges on WMT14, with calibrated false passes near zero and a small audited disagreement rate. It does not support semantic claims on XSum under the current task definition. Before XSum semantic scoring can mean anything, it needs either a different correctness question (for example, supported by the source without reference to the gold summary, with the bar recalibrated) or trusted known-right cases. Scoring all 200 inputs (stage 4) needs a new cap. For WMT14 it would narrow the intervals above. For XSum it would repeat the same limitation.
+The semantic pilot supports using judges on WMT14, with calibrated false passes near zero and a small audited disagreement rate. It does not support semantic claims on XSum under the current task definition. Before XSum semantic scoring can mean anything, it needs either a different correctness question (for example, supported by the source without reference to the gold summary, with the bar recalibrated) or trusted known-right cases. Stage 4 later scored all 200 WMT14 inputs (see its section). XSum was not scored at stage 4, because doing so would repeat the same limitation.

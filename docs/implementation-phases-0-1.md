@@ -255,7 +255,7 @@ Target several independently seeded pools for uncertainty assessment when cost p
 
 ### P1.4a — Semantic correctness track (offline and approval-gated)
 
-**Implementation status (2026-12-03):** Pilot complete for XSum and WMT14 inputs 0-24 under the frozen protocol (`configs/phase1/semantic-protocol.json`); see the [semantic appendix](results/phase1-report.md#semantic-appendix-p14a-pilot-inputs-0-24). WMT14 judging is usable; XSum semantic scoring is not meaningful under the current task question because both judges reject most gold references. Stage 4 (WMT14 inputs 0-199, approved $15 cap) has run: Jev on all 12,800 candidates, then the second judge on the pruned uncertain set and a 100-item audit. Its analysis waits on one owner-reviewed item. Pilot API spend: $5.01.
+**Implementation status (2026-12-03):** Pilot complete for XSum and WMT14 inputs 0-24 under the frozen protocol (`configs/phase1/semantic-protocol.json`); see the [semantic appendix](results/phase1-report.md#semantic-appendix-p14a-pilot-inputs-0-24). WMT14 judging is usable; XSum semantic scoring is not meaningful under the current task question because both judges reject most gold references. Stage 4 (WMT14 inputs 0-199, approved $15 cap) has run: Jev on all 12,800 candidates, then the second judge on the pruned uncertain set and a 100-item audit. Its analysis is complete; see the [WMT14 full-stage section](results/phase1-report.md#semantic-evaluation-wmt14-full-stage-p14a-stage-4-inputs-0-199). At K=64, 0.39 of pools pass (Jev-scored) and 0.61 (judge-resolved). API spend: $5.01 pilot + $9.87 stage 4 = $14.88.
 
 Follow [the Jev protocol](semantic-evaluation.md) on saved candidate pools. Keep the NCM checkpoint, stochastic generation, and existing conventional metrics unchanged.
 
