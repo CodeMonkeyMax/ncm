@@ -110,7 +110,7 @@ class HashTests(unittest.TestCase):
         self.assertEqual(protocol_hash(DEFAULT_HIGH, DEFAULT_LOW), protocol_hash(0.7, 0.3))
 
     def test_second_hash_depends_on_effort_and_max_tokens(self):
-        self.assertEqual((SECOND_EFFORT, SECOND_MAX_TOKENS), ("medium", 4000))
+        self.assertEqual((SECOND_EFFORT, SECOND_MAX_TOKENS), ("medium", 1000))
         base = request_hash("second", "xsum")
         with mock.patch("semantic_protocol.SECOND_EFFORT", "high"):
             self.assertNotEqual(request_hash("second", "xsum"), base)

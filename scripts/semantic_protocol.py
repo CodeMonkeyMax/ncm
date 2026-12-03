@@ -13,7 +13,7 @@ SECOND_MODEL = "claude-opus-5-5"
 DEFAULT_HIGH = 0.7
 DEFAULT_LOW = 0.3
 SECOND_EFFORT = "medium"
-SECOND_MAX_TOKENS = 4000
+SECOND_MAX_TOKENS = 1000  # probe max was 181 output tokens; owner set 1000 (cap $8)
 
 TASKS = ("xsum", "wmt14")
 JUDGES = ("jev", "second")
@@ -21,12 +21,12 @@ QUESTION_IDS = ("equivalent", "task_valid", "material_error")
 
 # Plain-dict wording; the hash and the SDK objects are both built from this.
 _VALID_NOUN = {
-    "xsum": "a correct and adequate summary of `source`",
+    "xsum": "a correct and adequate one-sentence summary of `source`",
     "wmt14": "a correct and adequate English translation of the German `source`",
 }
 _VALID_TRUE = {
-    "xsum": "`candidate` is a fluent summary that captures the main point of `source` and "
-            "follows `instructions`. A different wording or emphasis than `reference` is fine "
+    "xsum": "`candidate` is a fluent one-sentence summary that captures the main point of "
+            "`source` and follows `instructions`. A different wording or emphasis than `reference` is fine "
             "if it is still faithful to `source`.",
     "wmt14": "`candidate` is a fluent English translation that conveys the full meaning of the "
              "German `source`. A different wording than `reference` is fine if it is still "
@@ -34,8 +34,8 @@ _VALID_TRUE = {
 }
 _VALID_FALSE = {
     "xsum": "`candidate` misses the main point of `source`, is about a different topic, is "
-            "unreadable, or ignores `instructions` (for example it is a copied fragment of "
-            "`source` that says nothing useful).",
+            "longer than one sentence, is unreadable, or ignores `instructions` (for example "
+            "it is a copied fragment of `source` that says nothing useful).",
     "wmt14": "`candidate` is not English, omits a significant part of the German "
              "`source`, or is unreadable, so a reader would get the wrong message.",
 }

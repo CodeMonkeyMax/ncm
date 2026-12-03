@@ -294,7 +294,7 @@ class FixRound1Tests(unittest.TestCase):
             params = client.messages.batches.created[0][0]["params"]
             self.assertEqual(params["output_config"], {
                 "effort": "medium", "format": {"type": "json_schema", "schema": SECOND_JUDGE_SCHEMA}})
-            self.assertEqual(params["max_tokens"], 4000)
+            self.assertEqual(params["max_tokens"], SECOND_MAX_TOKENS)
             self.assertEqual(params["model"], SECOND_MODEL)
             self.assertEqual(SECOND_EFFORT, "medium")
             for absent in ("thinking", "temperature", "fallbacks", "system"):
@@ -535,7 +535,7 @@ class ProbeTests(unittest.TestCase):
 
     def test_probe_result_prints_output_tokens_and_stop_reason(self):
         def outcome(cid, k):
-            return succeeded(cid, stop="max_tokens", text="{", out=4000) if k == 0 else succeeded(cid, out=321)
+            return succeeded(cid, stop="max_tokens", text="{", out=SECOND_MAX_TOKENS) if k == 0 else succeeded(cid, out=321)
 
         with tempfile.TemporaryDirectory() as tmp:
             client = FakeClient(outcome, polls_before_end=0)
@@ -547,9 +547,9 @@ class ProbeTests(unittest.TestCase):
             result = out[out.index("wrote "):]  # the listing after the run
             lines = [l for l in result.splitlines() if l.strip().startswith("item ")]
             self.assertEqual(len(lines), 3)
-            self.assertEqual(sum("output_tokens=4000 stop_reason=max_tokens" in l for l in lines), 1)
+            self.assertEqual(sum(f"output_tokens={SECOND_MAX_TOKENS} stop_reason=max_tokens" in l for l in lines), 1)
             self.assertEqual(sum("output_tokens=321 stop_reason=end_turn" in l for l in lines), 2)
-            self.assertIn("max_output_tokens=4000", out)
+            self.assertIn(f"max_output_tokens={SECOND_MAX_TOKENS}", out)
             self.assertNotIn("source 0", out)  # ids and sizes only, no text
 
     def test_limit_run_never_shrinks_the_stage_view(self):

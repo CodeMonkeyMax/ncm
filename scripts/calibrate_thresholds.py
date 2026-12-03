@@ -36,7 +36,7 @@ GRID_LOW = (0.1, 0.2, 0.3, 0.4)
 MAX_FALSE_PASS = 0.02
 DEFAULT_SEED = 20261202
 
-DEFAULT_CASES = "runs/p14-calibration-set-v1/cases.jsonl"
+DEFAULT_CASES = "runs/p14-calibration-set-v2/cases.jsonl"
 DEFAULT_JEV = "runs/p14-jev-calibration-v1/records.jsonl"
 DEFAULT_SECOND = "runs/p14-second-calibration-v1/records.jsonl"
 DEFAULT_OUT = "runs/p14-calibration-v1"

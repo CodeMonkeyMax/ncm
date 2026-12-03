@@ -154,7 +154,7 @@ class SemanticChainTest(unittest.TestCase):
         self.root = root = Path(self._tmp.name)
         self.cases = calibration_cases()
         self.pilot = pilot_items()
-        cases_path = root / "runs" / "p14-calibration-set-v1" / "cases.jsonl"
+        cases_path = root / "runs" / "p14-calibration-set-v2" / "cases.jsonl"
         write_jsonl(cases_path, self.cases)
         (cases_path.parent / "manifest.json").write_text(json.dumps({"seed": 7}), encoding="utf-8")
         self.lexical = {i["item_id"]: float(i["candidate_rank"]) for i in self.pilot}

@@ -5,7 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import build_calibration_set
-from build_calibration_set import FAULT_TYPES, make_cases, make_cases_with_skips
+from build_calibration_set import FAULT_TYPES, SENTENCE_END, make_cases, make_cases_with_skips
 
 ROWS = [
     {"input_id": 0, "source": "Sales rose.", "reference": "Sales at Acme Corp rose 12% in 2015, and the firm is pleased with the result overall."},
@@ -92,10 +92,34 @@ class CalibrationSetTests(unittest.TestCase):
         cases, skips = make_cases_with_skips("xsum", [row, third], 7)
         self.assertEqual([c for c in cases if c["input_id"] == 0 and c["fault_type"] == "entity_swap"], [])
 
-    def test_borrowed_sentence_appends_other_first_sentence(self):
-        case = by_fault(make_cases("xsum", [ROWS[1], OTHER], 7), "borrowed_sentence")[0]
-        self.assertTrue(case["candidate"].startswith(ROWS[1]["reference"]))
-        self.assertTrue(case["candidate"].endswith("Police in Glasgow said the man was arrested."))
+    def test_borrowed_sentence_joins_other_first_sentence_as_a_clause(self):
+        # One sentence, so a judge told "one-sentence summary" cannot fail it on length
+        # alone: the case tests whether the unsupported claim is caught.
+        case = by_fault(make_cases("xsum", [ROWS[2], OTHER], 7), "borrowed_sentence")[0]
+        self.assertTrue(case["candidate"].startswith(ROWS[2]["reference"].rstrip()[:-1] + ", and "))
+        self.assertTrue(case["candidate"].endswith(", and Police in Glasgow said the man was arrested."))
+        self.assertEqual(len(SENTENCE_END.split(case["candidate"])), 1)
+
+    def test_borrowed_sentence_lowercases_a_leading_function_word(self):
+        row = {"input_id": 0, "source": "s", "reference": "Sales rose sharply."}
+        other = {"input_id": 1, "source": "s", "reference": "The council voted to close the library. It cost a lot."}
+        case = by_fault(make_cases("wmt14", [row, other], 7), "borrowed_sentence")[0]
+        self.assertEqual(case["candidate"], "Sales rose sharply, and the council voted to close the library.")
+
+    def test_borrowed_sentence_lowercases_words_the_references_use_in_lowercase(self):
+        # "As" appears lowercase elsewhere ("as planned"), so it is an ordinary word;
+        # "Google" never does, so it stays capitalised.
+        rows = [
+            {"input_id": 0, "source": "s", "reference": "Work went as planned."},
+            {"input_id": 1, "source": "s", "reference": "As a result, prices rose."},
+            {"input_id": 2, "source": "s", "reference": "Google hired a new chief."},
+        ]
+        cases = {c["input_id"]: c for c in by_fault(make_cases("xsum", rows, 7), "borrowed_sentence")}
+        for case in cases.values():
+            self.assertNotIn(", and As ", case["candidate"])
+        google = [c for c in cases.values() if c["candidate"].endswith("Google hired a new chief.")]
+        for case in google:
+            self.assertIn(", and Google hired", case["candidate"])
 
     def test_dropped_clause_removes_text_after_last_comma(self):
         case = by_fault(make_cases("xsum", ROWS, 7), "dropped_clause")

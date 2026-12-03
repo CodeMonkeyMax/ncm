@@ -186,7 +186,7 @@ class CliTests(unittest.TestCase):
         cases, recs = synthetic(wrong=wrong)
         for i, r in enumerate(recs):
             r["judge_model_resolved"] = models[i % len(models)]
-        write_jsonl(self.root / "runs/p14-calibration-set-v1/cases.jsonl", cases)
+        write_jsonl(self.root / "runs/p14-calibration-set-v2/cases.jsonl", cases)
         write_jsonl(self.root / "runs/p14-jev-calibration-v1/records.jsonl", recs)
         write_jsonl(self.root / "runs/p14-second-calibration-v1/records.jsonl",
                     [{"item_id": c["item_id"], "decision": "fail", "error": None,
@@ -215,7 +215,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(p["jev_model_resolved"], [JEV_MODEL])
         self.assertEqual(p["second_model"], SECOND_MODEL)
         self.assertEqual(p["calibration_seed"], 20261202)
-        cases_path = self.root / "runs/p14-calibration-set-v1/cases.jsonl"
+        cases_path = self.root / "runs/p14-calibration-set-v2/cases.jsonl"
         self.assertEqual(p["calibration_set_sha256"], hashlib.sha256(cases_path.read_bytes()).hexdigest())
         self.assertIn("frozen_utc", p)
         self.assertEqual(p["counts"]["xsum"]["n_known_wrong"], 60)
@@ -269,7 +269,7 @@ class CliTests(unittest.TestCase):
         self.stage()
         _, msg = self.run_cli()
         self.assertIn("using default 20261202", msg)
-        (self.root / "runs/p14-calibration-set-v1/manifest.json").write_text('{"seed": 7}')
+        (self.root / "runs/p14-calibration-set-v2/manifest.json").write_text('{"seed": 7}')
         self.protocol.unlink()
         _, msg = self.run_cli()
         self.assertNotIn("using default", msg)
@@ -372,7 +372,7 @@ class CliTests(unittest.TestCase):
             c = case("xsum", 100 + i, "known_wrong", "dropped_clause")
             cases.append(c)
             recs.append(rec(c, 0.99, 0.0))
-        write_jsonl(self.root / "runs/p14-calibration-set-v1/cases.jsonl", cases)
+        write_jsonl(self.root / "runs/p14-calibration-set-v2/cases.jsonl", cases)
         write_jsonl(self.root / "runs/p14-jev-calibration-v1/records.jsonl", recs)
         write_jsonl(self.root / "runs/p14-second-calibration-v1/records.jsonl",
                     [{"item_id": c["item_id"], "decision": "fail", "error": None,

@@ -194,7 +194,24 @@ def borrowed_sentence(row: dict, rows: list[dict], rng: random.Random) -> tuple[
             options.append(sentence)
     if not options:
         return None, "no other reference"
-    return row["reference"].rstrip() + " " + rng.choice(options), ""
+    # Join as a clause so the candidate stays one sentence: the case then tests whether
+    # a judge catches the unsupported claim, not whether it counts sentences (the XSum
+    # task is a one-sentence summary).
+    borrowed = rng.choice(options).strip()
+    first = borrowed.split(" ", 1)[0]
+    # Mid-sentence capitals would mark the splice. Lowercase the first word when it is a
+    # function word or the sources or references use it in lowercase (so it is not a name).
+    lowercase_words = {w for r in rows for text in (r["source"], r["reference"])
+                       for w in re.findall(r"\b[a-z][\w'-]*", text)}
+    word = first.rstrip(",;:")
+    if word != "I" and (word in NOT_ENTITY or word.lower() in lowercase_words):
+        borrowed = borrowed[0].lower() + borrowed[1:]
+    if borrowed[-1] not in ".!?":
+        borrowed += "."
+    base = row["reference"].rstrip()
+    if base[-1] in ".!?":
+        base = base[:-1]
+    return base + ", and " + borrowed, ""
 
 
 def dropped_clause(row: dict, rows: list[dict], rng: random.Random) -> tuple[str | None, str]:

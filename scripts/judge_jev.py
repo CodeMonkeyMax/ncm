@@ -37,7 +37,7 @@ from semantic_protocol import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-CALIBRATION_CASES = ROOT / "runs" / "p14-calibration-set-v1" / "cases.jsonl"
+CALIBRATION_CASES = ROOT / "runs" / "p14-calibration-set-v2" / "cases.jsonl"
 PILOT_RUNS = {
     "xsum": ROOT / "runs" / "p13-xsum-test200-k64-v1",
     "wmt14": ROOT / "runs" / "p13-wmt14-test200-k64-v1",
