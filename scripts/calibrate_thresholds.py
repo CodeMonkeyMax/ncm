@@ -29,6 +29,7 @@ EXIT_PROTOCOL_EXISTS = 3
 EXIT_INCOMPLETE = 4
 EXIT_WRONG_MODEL = 5
 EXIT_STALE_REQUEST = 6
+EXIT_OVERRIDE_FAILS_GATE = 7
 
 ROOT = Path(__file__).resolve().parents[1]
 GRID_HIGH = (0.6, 0.7, 0.8, 0.9)
@@ -110,6 +111,34 @@ def gate_false_pass_rate(row: dict, gate_exclude=frozenset()) -> float | None:
     return _rate(sum(c["false_pass"] for c in cells), sum(c["n"] for c in cells))
 
 
+def pair_meets_gate(table: list[dict], pair: tuple[float, float],
+                    gate_exclude=frozenset()) -> bool:
+    """True if every task's gate false-pass rate at `pair` is defined and <= MAX_FALSE_PASS."""
+    rows = [r for r in table if (r["high"], r["low"]) == pair]
+    rates = [gate_false_pass_rate(r, gate_exclude) for r in rows]
+    return bool(rows) and all(rate is not None and rate <= MAX_FALSE_PASS for rate in rates)
+
+
+def _parse_override(value: str | None, reason: str | None) -> tuple[float, float] | None:
+    if value is None:
+        if reason is not None:
+            raise ValueError("--override-reason needs --override")
+        return None
+    if not reason or not reason.strip():
+        raise ValueError("--override needs --override-reason")
+    parts = value.split(",")
+    try:
+        high, low = (float(x) for x in parts)
+    except ValueError:
+        raise ValueError(f"--override must be HIGH,LOW, got {value!r}") from None
+    if high not in GRID_HIGH or low not in GRID_LOW:
+        raise ValueError(f"--override {value!r} is not on the grid (high in {GRID_HIGH}, "
+                         f"low in {GRID_LOW})")
+    if low >= high:
+        raise ValueError(f"--override {value!r}: low must be below high")
+    return high, low
+
+
 def choose_thresholds(table: list[dict], gate_exclude=frozenset()) -> tuple[float, float] | None:
     """Among pairs where every task meets MAX_FALSE_PASS, take the least pooled uncertain
     share; ties go to the higher `high`, then the lower `low`. An undefined rate fails.
@@ -187,6 +216,10 @@ def _parse(argv):
     p.add_argument("--allow-incomplete", action="store_true",
                    help="freeze even if calibration records are missing or errored; the "
                         "protocol then records incomplete_calibration: true and the counts")
+    p.add_argument("--override", metavar="HIGH,LOW",
+                   help="freeze this grid pair instead of the rule's choice; it must still meet "
+                        "the false-pass gate. Needs --override-reason. Both choices are recorded")
+    p.add_argument("--override-reason", help="why the owner overrides the rule (recorded)")
     p.add_argument("--gate-exclude", action="append", default=[], metavar="TASK:FAULT",
                    help="leave this (task, fault_type) cell out of the false-pass gate; it is "
                         "still reported. Repeatable. Default: none")
@@ -256,6 +289,7 @@ def main(argv=None, root: Path = ROOT) -> int:
 
     try:
         gate_exclude = _parse_gate_exclude(args.gate_exclude)
+        override = _parse_override(args.override, args.override_reason)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_USAGE
@@ -275,7 +309,9 @@ def main(argv=None, root: Path = ROOT) -> int:
     for row in table:
         row["gate_false_pass_rate"] = gate_false_pass_rate(row, set(gate_exclude))
     second = second_judge_false_pass(cases, second_records)
-    chosen = choose_thresholds(table, set(gate_exclude))
+    rule_choice = choose_thresholds(table, set(gate_exclude))
+    chosen = override if override is not None else rule_choice
+    override_fails = override is not None and not pair_meets_gate(table, override, set(gate_exclude))
     complete = completeness(table, cases, second_records)
     incomplete = any(v for entry in complete.values() for v in entry.values())
 
@@ -293,7 +329,7 @@ def main(argv=None, root: Path = ROOT) -> int:
                      and not _errored(r)})
     wrong_models = [m for m in models if m != JEV_MODEL]
 
-    if chosen is not None and proto.exists():
+    if chosen is not None and not override_fails and proto.exists():
         print(f"error: {proto} already exists; pass --new-version to write a v2 file "
               f"(nothing written)", file=sys.stderr)
         return EXIT_PROTOCOL_EXISTS
@@ -302,7 +338,10 @@ def main(argv=None, root: Path = ROOT) -> int:
     write_json(calibration_path, {
         "grid_high": list(GRID_HIGH), "grid_low": list(GRID_LOW), "max_false_pass": MAX_FALSE_PASS,
         "gate_exclude": [f"{t}:{f}" for t, f in gate_exclude],
-        "chosen": list(chosen) if chosen else None, "calibration_seed": seed,
+        "chosen": list(chosen) if chosen else None,
+        "rule_choice": list(rule_choice) if rule_choice else None,
+        "override_reason": args.override_reason if override is not None else None,
+        "calibration_seed": seed,
         "calibration_set_sha256": cases_sha, "jev_model_resolved": models,
         "completeness": complete, "incomplete_calibration": incomplete,
         "table": table, "second_judge_false_pass": second,
@@ -317,6 +356,10 @@ def main(argv=None, root: Path = ROOT) -> int:
         print(f"error: scored Jev records resolve to {wrong_models}, not the pinned {JEV_MODEL}; "
               f"refusing to freeze. Evidence: {calibration_path}", file=sys.stderr)
         return EXIT_WRONG_MODEL
+    if override_fails:
+        print(f"error: override {override} does not keep every task's gate false-pass rate <= "
+              f"{MAX_FALSE_PASS}; no protocol written (see {calibration_path})", file=sys.stderr)
+        return EXIT_OVERRIDE_FAILS_GATE
     if chosen is None:
         print(f"no (high, low) pair keeps every task's false-pass rate <= {MAX_FALSE_PASS}; "
               f"no protocol written (see {calibration_path})", file=sys.stderr)
@@ -336,6 +379,9 @@ def main(argv=None, root: Path = ROOT) -> int:
                                                   "n_scored", "n_uncertain", "n_errored", "n_missing")}
                    for r in chosen_rows},
         "gate_exclude": [f"{t}:{f}" for t, f in gate_exclude],
+        "chosen_by": "owner_override" if override is not None else "rule",
+        "rule_choice": list(rule_choice) if rule_choice else None,
+        **({"override_reason": args.override_reason} if override is not None else {}),
         "incomplete_calibration": incomplete,
         **({"incomplete_counts": complete} if incomplete else {}),
         "frozen_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),

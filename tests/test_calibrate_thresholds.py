@@ -393,6 +393,47 @@ class CliTests(unittest.TestCase):
         self.assertGreater(r["false_pass_rate"], MAX_FALSE_PASS)
         self.assertEqual(r["gate_false_pass_rate"], 0.0)
 
+    def test_override_freezes_owner_pair_and_records_rule_choice(self):
+        self.stage()
+        code, msg = self.run_cli("--override", "0.8,0.2", "--override-reason", "owner: stricter")
+        self.assertEqual(code, 0, msg)
+        p = json.loads(self.protocol.read_text(encoding="utf-8"))
+        self.assertEqual((p["high"], p["low"]), (0.8, 0.2))
+        self.assertEqual(p["protocol_hash"], protocol_hash(0.8, 0.2))
+        self.assertEqual(p["chosen_by"], "owner_override")
+        self.assertEqual(p["rule_choice"], [0.9, 0.1])
+        self.assertEqual(p["override_reason"], "owner: stricter")
+        self.assertEqual(p["counts"]["xsum"]["n_known_wrong"], 60)
+        cal = json.loads((self.root / "runs/p14-calibration-v1/calibration.json").read_text(encoding="utf-8"))
+        self.assertEqual((cal["chosen"], cal["rule_choice"]), ([0.8, 0.2], [0.9, 0.1]))
+
+    def test_rule_choice_is_recorded_without_override(self):
+        self.stage()
+        self.assertEqual(self.run_cli()[0], 0)
+        p = json.loads(self.protocol.read_text(encoding="utf-8"))
+        self.assertEqual((p["chosen_by"], p["rule_choice"]), ("rule", [0.9, 0.1]))
+        self.assertNotIn("override_reason", p)
+
+    def test_override_must_be_on_grid_and_have_a_reason(self):
+        self.stage()
+        for args in (("--override", "0.75,0.2", "--override-reason", "x"),
+                     ("--override", "0.8", "--override-reason", "x"),
+                     ("--override", "0.2,0.8", "--override-reason", "x"),
+                     ("--override", "0.8,0.2"),
+                     ("--override-reason", "x")):
+            code, _ = self.run_cli(*args)
+            self.assertEqual(code, ct.EXIT_USAGE, args)
+        self.assertFalse(self.protocol.exists())
+
+    def test_override_must_meet_the_gate(self):
+        self.gate_fixture()  # xsum dropped_clause passes everywhere unless excluded
+        code, msg = self.run_cli("--override", "0.8,0.2", "--override-reason", "x")
+        self.assertEqual(code, ct.EXIT_OVERRIDE_FAILS_GATE, msg)
+        self.assertFalse(self.protocol.exists())
+        code, msg = self.run_cli("--override", "0.8,0.2", "--override-reason", "x",
+                                 "--gate-exclude", "xsum:dropped_clause")
+        self.assertEqual(code, 0, msg)
+
     def test_gate_exclude_rejects_unknown_cells(self):
         self.stage()
         for bad in ("xsum", "sudoku:dropped_clause", "xsum:typo", "xsum:identity"):
