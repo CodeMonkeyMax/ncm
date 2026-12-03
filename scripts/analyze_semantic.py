@@ -1,0 +1,472 @@
+"""Semantic pass-within-K analysis for the P1.4a pilot (inputs 0-24, 64 candidates each).
+
+Per task and K in (1, 4, 16, 64) it reports, with input-level bootstrap 95% intervals
+(same function and seeding scheme as analyze_phase1):
+
+- lexical_oracle: best-of-first-k of the reference metric (XSum rougeL, WMT14 sentence chrF)
+- jev_scored: any of the first k candidates has a Jev decision of "pass" (Jev-scored)
+- judge_resolved: Jev, with uncertain or errored items replaced by a confident second-judge
+  decision from the uncertain stage (judge-resolved). Confident Jev verdicts are never changed.
+- reference_equivalent: any of the first k has p_equivalent >= high
+
+Uncertain, errored, skipped and missing items never count as passes. Local only: no network
+calls, no held-out text is read or written (item ids, probabilities and decisions only).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+from analyze_phase1 import _per_candidate_metrics, bootstrap_mean_interval, write_json
+from audit_sample import build_review_queue, read_records, reweighted_disagreement
+from calibrate_thresholds import GRID_HIGH, GRID_LOW
+from judge_jev import PILOT_INPUT_IDS, PILOT_RUNS, ROOT, resolve_out
+from semantic_protocol import decide_jev
+
+K_VALUES = (1, 4, 16, 64)
+LEXICAL_KEY = {"xsum": "rougeL", "wmt14": "sentence_chrf"}
+TASKS = ("xsum", "wmt14")
+BOOTSTRAP_SAMPLES = 5000
+BOOTSTRAP_SEED = 20261112  # analyze_phase1 default
+CURVE_NAMES = ("lexical_oracle", "jev_scored", "judge_resolved", "reference_equivalent")
+STATUSES = ("pass", "fail", "uncertain", "errored", "skipped", "missing")
+LABELS = {"jev_scored": "Jev-scored", "judge_resolved": "judge-resolved",
+          "owner_reviewed": "owner-reviewed"}
+NOT_AVAILABLE = {"status": "not available"}
+
+DEFAULTS = {
+    "protocol": ROOT / "configs" / "phase1" / "semantic-protocol.json",
+    "jev_records": ROOT / "runs" / "p14-jev-pilot-v1" / "records.jsonl",
+    "second_uncertain": ROOT / "runs" / "p14-second-uncertain-v1" / "records.jsonl",
+    "second_audit": ROOT / "runs" / "p14-second-audit-v1" / "records.jsonl",
+    "audit_sample": ROOT / "runs" / "p14-audit-v1" / "sample.jsonl",
+    "queue": ROOT / "runs" / "p14-audit-v1" / "queue.json",
+    "verdicts": ROOT / "runs" / "p14-review-v1" / "verdicts.jsonl",
+    "calibration": ROOT / "runs" / "p14-calibration-v1" / "calibration.json",
+    "jev_calibration": ROOT / "runs" / "p14-jev-calibration-v1" / "records.jsonl",
+    "second_calibration": ROOT / "runs" / "p14-second-calibration-v1" / "records.jsonl",
+    "out": ROOT / "runs" / "p14-semantic-analysis-v1",
+}
+
+
+# ---- decisions ---------------------------------------------------------------------
+
+def pass_within_k(decisions_by_input: dict[int, list[str]], k: int) -> dict[int, float]:
+    """1.0 if any of the first k decisions is "pass", else 0.0. Lists are rank-ordered."""
+    result: dict[int, float] = {}
+    for input_id, decisions in decisions_by_input.items():
+        if len(decisions) < k:
+            raise ValueError(f"input {input_id} has {len(decisions)} decisions, fewer than k={k}")
+        result[input_id] = 1.0 if "pass" in decisions[:k] else 0.0
+    return result
+
+
+def jev_status(record: dict | None, high: float, low: float) -> str:
+    """pass | fail | uncertain | errored | skipped | missing for one Jev record."""
+    if record is None:
+        return "missing"
+    if record.get("skip_reason"):
+        return "skipped"
+    if (record.get("error") is not None or record.get("p_task_valid") is None
+            or record.get("p_material_error") is None):
+        return "errored"
+    return decide_jev(record["p_task_valid"], record["p_material_error"], high, low)
+
+
+def jev_decisions(ids: list[str], jev_by_id: dict, high: float, low: float) -> list[str]:
+    return [jev_status(jev_by_id.get(i), high, low) for i in ids]
+
+
+def judge_resolved_decisions(ids: list[str], jev_by_id: dict, second_by_id: dict,
+                             high: float, low: float) -> list[str]:
+    """Jev status, replaced by a confident second-judge decision only where Jev is
+    uncertain or errored. Confident Jev verdicts are final."""
+    out = []
+    for item_id, status in zip(ids, jev_decisions(ids, jev_by_id, high, low)):
+        if status in ("uncertain", "errored"):
+            second = second_by_id.get(item_id)
+            if (second is not None and second.get("error") is None
+                    and second.get("decision") in ("pass", "fail")):
+                status = second["decision"]
+        out.append(status)
+    return out
+
+
+def reference_equivalent_decisions(ids: list[str], jev_by_id: dict, high: float) -> list[str]:
+    out = []
+    for item_id in ids:
+        record = jev_by_id.get(item_id)
+        usable = (record is not None and not record.get("skip_reason")
+                  and record.get("error") is None and record.get("p_equivalent") is not None)
+        out.append("pass" if usable and record["p_equivalent"] >= high else "not_pass")
+    return out
+
+
+def _index(records: list[dict]) -> dict[str, dict]:
+    """item_id -> record; a later successful record wins, an error never replaces a success."""
+    latest: dict[str, dict] = {}
+    for rec in records:
+        old = latest.get(rec["item_id"])
+        if old is None or rec.get("error") is None or old.get("error") is not None:
+            latest[rec["item_id"]] = rec
+    return latest
+
+
+# ---- pools and lexical oracle ------------------------------------------------------
+
+def build_pools(items: list[dict]) -> dict[str, dict[int, list[str]]]:
+    """{task: {input_id: [item_id by candidate_rank]}} from the judge item list."""
+    grouped: dict[str, dict[int, list[tuple[int, str]]]] = {}
+    for item in items:
+        grouped.setdefault(item["task"], {}).setdefault(item["input_id"], []).append(
+            (item["candidate_rank"], item["item_id"]))
+    return {task: {i: [iid for _, iid in sorted(rows)] for i, rows in sorted(by_input.items())}
+            for task, by_input in grouped.items()}
+
+
+def lexical_from_run(task: str, run_dir: Path, input_ids) -> dict[str, float]:
+    """candidate_id -> rougeL (xsum) or sentence chrF (wmt14), via analyze_phase1's metric."""
+    from metrics import read_jsonl, validate_records
+    wanted = set(input_ids)
+    rows = {name: [r for r in read_jsonl(Path(run_dir) / f"{name}.jsonl") if r.get("input_id") in wanted]
+            for name in ("candidates", "references", "contexts")}
+    _, ordered = validate_records(rows["candidates"], rows["references"], rows["contexts"])
+    return {cid: m[LEXICAL_KEY[task]] for cid, m in _per_candidate_metrics(task, ordered).items()}
+
+
+def lexical_oracle_by_input(pools: dict[int, list[str]], lexical: dict[str, float],
+                            k: int) -> dict[int, float]:
+    result = {}
+    for input_id, ids in pools.items():
+        if len(ids) < k:
+            raise ValueError(f"input {input_id} has {len(ids)} candidates, fewer than k={k}")
+        result[input_id] = max(lexical[i] for i in ids[:k])
+    return result
+
+
+# ---- curves ------------------------------------------------------------------------
+
+def _interval(values: list[float], seed: int, samples: int) -> dict[str, float]:
+    return {"mean": sum(values) / len(values),
+            **bootstrap_mean_interval(values, seed, samples)}
+
+
+def curves(task: str, pools: dict[int, list[str]], jev_by_id: dict, second_by_id: dict,
+           lexical: dict[str, float] | None, high: float, low: float, ks=K_VALUES,
+           bootstrap_samples: int = BOOTSTRAP_SAMPLES, bootstrap_seed: int = BOOTSTRAP_SEED,
+           metrics: tuple[str, ...] = CURVE_NAMES) -> dict[str, dict]:
+    """{str(k): {curve: {mean, lower_95, upper_95}, share_pools_with_uncertain, ...}}.
+
+    Bootstrap resamples inputs. Seed per point is bootstrap_seed + k + curve_index,
+    the analyze_phase1 scheme. lexical_oracle is skipped when no lexical scores are given."""
+    inputs = sorted(pools)
+    jev = {i: jev_decisions(pools[i], jev_by_id, high, low) for i in inputs}
+    resolved = {i: judge_resolved_decisions(pools[i], jev_by_id, second_by_id, high, low)
+                for i in inputs}
+    equivalent = {i: reference_equivalent_decisions(pools[i], jev_by_id, high) for i in inputs}
+    result: dict[str, dict] = {}
+    for k in ks:
+        series: dict[str, dict[int, float]] = {}
+        if lexical:
+            series["lexical_oracle"] = lexical_oracle_by_input(
+                {i: pools[i] for i in inputs}, lexical, k)
+        series["jev_scored"] = pass_within_k(jev, k)
+        series["judge_resolved"] = pass_within_k(resolved, k)
+        series["reference_equivalent"] = pass_within_k(equivalent, k)
+        point: dict[str, Any] = {}
+        for index, name in enumerate(CURVE_NAMES):
+            if name in metrics and name in series:
+                point[name] = _interval([series[name][i] for i in inputs],
+                                        bootstrap_seed + k + index, bootstrap_samples)
+        point["share_pools_with_uncertain"] = (
+            sum("uncertain" in jev[i][:k] for i in inputs) / len(inputs))
+        point["share_pools_with_errored"] = (
+            sum("errored" in jev[i][:k] for i in inputs) / len(inputs))
+        result[str(k)] = point
+    return result
+
+
+def threshold_sensitivity(task: str, pools: dict[int, list[str]], jev_by_id: dict,
+                          high: float, low: float, ks=K_VALUES,
+                          bootstrap_samples: int = BOOTSTRAP_SAMPLES,
+                          bootstrap_seed: int = BOOTSTRAP_SEED,
+                          grid_high=GRID_HIGH, grid_low=GRID_LOW) -> dict:
+    """jev_scored pass-within-K at each axis neighbour of (high, low) on the grid."""
+    def position(grid, value):
+        return next((n for n, g in enumerate(grid) if math.isclose(g, value)), None)
+
+    hi_pos, lo_pos = position(grid_high, high), position(grid_low, low)
+    candidates: list[tuple[float, float]] = []
+    note = None
+    if hi_pos is None or lo_pos is None:
+        note = "frozen (high, low) is not on the grid; no neighbours computed"
+    else:
+        for step in (-1, 1):
+            if 0 <= hi_pos + step < len(grid_high):
+                candidates.append((grid_high[hi_pos + step], low))
+            if 0 <= lo_pos + step < len(grid_low):
+                candidates.append((high, grid_low[lo_pos + step]))
+    neighbours, skipped = [], []
+    for n_high, n_low in candidates:
+        if n_low >= n_high:
+            skipped.append({"high": n_high, "low": n_low})
+            continue
+        neighbours.append({
+            "high": n_high, "low": n_low,
+            "curves": curves(task, pools, jev_by_id, {}, None, n_high, n_low, ks,
+                             bootstrap_samples, bootstrap_seed, metrics=("jev_scored",)),
+        })
+    result = {"frozen": {"high": high, "low": low}, "neighbours": neighbours,
+              "skipped_low_not_below_high": skipped}
+    if note:
+        result["note"] = note
+    return result
+
+
+# ---- review outcomes ---------------------------------------------------------------
+
+def _second_decision(record: dict | None) -> str | None:
+    if record is None or record.get("error") is not None:
+        return None
+    return record.get("decision")
+
+
+def review_outcomes(queue: list[str] | None, verdicts: list[dict] | None,
+                    sample: list[dict] | None, jev_by_id: dict, second_by_id: dict,
+                    high: float, low: float) -> dict:
+    """Owner verdicts joined with which judge each agreed with (computed here, never shown
+    to the reviewer). The last verdict per item wins. Notes are not copied."""
+    if queue is None or verdicts is None:
+        return dict(NOT_AVAILABLE, reason="queue or review verdicts file absent")
+    latest = {v["item_id"]: v for v in verdicts}
+    rows, counts, verdict_counts = [], Counter(jev=0, second=0, neither=0), Counter()
+    for item_id in queue:
+        record = jev_by_id.get(item_id)
+        jev_d = jev_status(record, high, low)
+        second_d = _second_decision(second_by_id.get(item_id))
+        verdict = latest.get(item_id, {}).get("verdict")
+        agreed = None
+        if verdict in ("correct", "error"):
+            right = "pass" if verdict == "correct" else "fail"
+            hits = [name for name, d in (("jev", jev_d), ("second", second_d)) if d == right]
+            agreed = hits[0] if len(hits) == 1 else ("both" if hits else "neither")
+            counts[agreed] += 1
+        if verdict:
+            verdict_counts[verdict] += 1
+        rows.append({"item_id": item_id, "task": record.get("task") if record else None,
+                     "verdict": verdict, "jev_decision": jev_d, "second_decision": second_d,
+                     "agreed_with": agreed})
+    reviewed = sum(1 for r in rows if r["verdict"])
+    result = {
+        "label": LABELS["owner_reviewed"],
+        "queued": len(queue), "reviewed": reviewed, "unreviewed": len(queue) - reviewed,
+        "verdict_counts": dict(verdict_counts),
+        "agreed_with_counts": dict(counts),
+        "items": rows,
+        "sample_size_note": (f"owner-reviewed outcomes rest on a small sample ({reviewed} "
+                             "reviewed items); read them as indicative, not as a rate estimate"),
+    }
+    if sample is None:
+        result["disagreements_left_out_by_cap"] = dict(
+            NOT_AVAILABLE, reason="audit sample absent; cannot recover capped disagreements")
+    else:
+        jev_decisions_by_id = {r["item_id"]: jev_status(jev_by_id.get(r["item_id"]), high, low)
+                               for r in sample}
+        everything = build_review_queue(sample, jev_decisions_by_id, second_by_id, cap=10 ** 9)
+        task_of = {r["item_id"]: r["task"] for r in sample}
+        left = Counter(task_of[i] for i in everything if i not in set(queue))
+        result["disagreements_left_out_by_cap"] = dict(left)
+    return result
+
+
+# ---- spend -------------------------------------------------------------------------
+
+def _p95(values: list[float]) -> float:
+    ordered = sorted(values)
+    return ordered[max(0, math.ceil(0.95 * len(ordered)) - 1)]
+
+
+def _read_jsonl(path: Path) -> list[dict]:
+    return [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines()
+            if line.strip()]
+
+
+def spend_summary(paths: list[Path]) -> dict:
+    """Per stage (records directory name) and per judge: requests (reused and skipped
+    records excluded), tokens, USD, latency mean and p95 where present."""
+    stages: dict[str, dict] = {}
+    per_judge: dict[str, dict] = {}
+    unavailable = []
+    for path in map(Path, paths):
+        if not path.is_file():
+            unavailable.append(str(path))
+            continue
+        stage = path.parent.name
+        records = _read_jsonl(path)
+        judge = next((r["judge"] for r in records if r.get("judge")),
+                     "jev" if "jev" in stage else "second")
+        sent = [r for r in records if not r.get("reused_from") and not r.get("skip_reason")]
+        latencies = [r["latency_s"] for r in sent if r.get("latency_s") is not None]
+        entry = {
+            "judge": judge, "records": len(records), "requests": len(sent),
+            "reused_records": sum(1 for r in records if r.get("reused_from")),
+            "skipped_records": sum(1 for r in records if r.get("skip_reason")),
+            "errored_requests": sum(1 for r in sent if r.get("error") is not None),
+            "input_tokens": sum(r.get("input_tokens") or 0 for r in sent),
+            "output_tokens": sum(r.get("output_tokens") or 0 for r in sent),
+            "cost_usd": sum(r.get("cost_usd") or 0.0 for r in sent),
+            "latency_mean_s": sum(latencies) / len(latencies) if latencies else None,
+            "latency_p95_s": _p95(latencies) if latencies else None,
+        }
+        stages[stage] = entry
+        total = per_judge.setdefault(judge, {"requests": 0, "input_tokens": 0,
+                                             "output_tokens": 0, "cost_usd": 0.0})
+        for key in total:
+            total[key] += entry[key]
+    return {"stages": stages, "per_judge": per_judge, "not_available": unavailable}
+
+
+# ---- assembly ----------------------------------------------------------------------
+
+def analyze(*, pools: dict[str, dict[int, list[str]]], jev_records: list[dict],
+            second_uncertain: list[dict], second_audit: list[dict] | None,
+            lexical: dict[str, float], high: float, low: float,
+            bootstrap_samples: int = BOOTSTRAP_SAMPLES, bootstrap_seed: int = BOOTSTRAP_SEED,
+            ks=K_VALUES, sample: list[dict] | None = None, queue: list[str] | None = None,
+            verdicts: list[dict] | None = None) -> dict:
+    jev_by_id = _index(jev_records)
+    uncertain_by_id = _index(second_uncertain)  # the only second-judge records used to resolve
+    audit_by_id = _index(second_audit) if second_audit is not None else None
+    result: dict[str, Any] = {
+        "schema_version": 1,
+        "labels": dict(LABELS),
+        "protocol": {"high": high, "low": low},
+        "pilot": {"input_ids": list(PILOT_INPUT_IDS), "ks": list(ks)},
+        "bootstrap": {"method": "input-level resampling, analyze_phase1.bootstrap_mean_interval",
+                      "samples": bootstrap_samples, "seed": bootstrap_seed,
+                      "seed_per_point": "seed + k + curve_index"},
+        "rules": {
+            "jev_scored": "only a Jev decision of pass counts; uncertain, errored, skipped and "
+                          "missing count as not-pass",
+            "judge_resolved": "Jev decision, replaced by a confident (pass or fail) second-judge "
+                              "decision from the uncertain stage only where Jev is uncertain or "
+                              "errored; confident Jev verdicts and audit records never override",
+            "reference_equivalent": "p_equivalent >= high; null, error or skip is not-pass",
+        },
+        "tasks": {},
+    }
+    for task in sorted(pools):
+        task_pools = pools[task]
+        ids = [i for ids_ in task_pools.values() for i in ids_]
+        statuses = Counter(jev_status(jev_by_id.get(i), high, low) for i in ids)
+        missing = [i for i in ids if i not in jev_by_id]
+        result["tasks"][task] = {
+            "lexical_metric": LEXICAL_KEY.get(task),
+            "inputs": len(task_pools),
+            "candidates_per_input": sorted({len(v) for v in task_pools.values()}),
+            "jev_status_counts": {s: statuses.get(s, 0) for s in STATUSES},
+            "missing_items": {"count": len(missing), "first_50": missing[:50]},
+            "second_uncertain_records": sum(1 for i in ids if i in uncertain_by_id),
+            "curves": curves(task, task_pools, jev_by_id, uncertain_by_id, lexical, high, low,
+                             ks, bootstrap_samples, bootstrap_seed),
+            "threshold_sensitivity": threshold_sensitivity(
+                task, task_pools, jev_by_id, high, low, ks, bootstrap_samples, bootstrap_seed),
+        }
+    if sample is not None and audit_by_id is not None:
+        result["reweighted_disagreement"] = reweighted_disagreement(sample, audit_by_id)
+    else:
+        result["reweighted_disagreement"] = dict(NOT_AVAILABLE,
+                                                 reason="audit sample or audit second-judge records absent")
+    result["review_outcomes"] = review_outcomes(
+        queue, verdicts, sample, jev_by_id, audit_by_id or {}, high, low)
+    return result
+
+
+# ---- CLI ---------------------------------------------------------------------------
+
+def _fail(message: str) -> int:
+    print(message, file=sys.stderr)
+    return 2
+
+
+def _parse(argv):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--out", default=str(DEFAULTS["out"]), help="output dir, must start with runs/p14-")
+    for flag, key in (("protocol", "protocol"), ("jev-records", "jev_records"),
+                      ("second-uncertain", "second_uncertain"), ("second-audit", "second_audit"),
+                      ("audit-sample", "audit_sample"), ("queue", "queue"),
+                      ("verdicts", "verdicts"), ("calibration", "calibration"),
+                      ("jev-calibration-records", "jev_calibration"),
+                      ("second-calibration-records", "second_calibration")):
+        p.add_argument(f"--{flag}", default=str(DEFAULTS[key]))
+    p.add_argument("--bootstrap-samples", type=int, default=BOOTSTRAP_SAMPLES)
+    p.add_argument("--bootstrap-seed", type=int, default=BOOTSTRAP_SEED)
+    return p.parse_args(argv)
+
+
+def load_pilot(tasks=TASKS) -> tuple[dict, dict]:
+    """(pools, lexical) from the frozen pilot runs, via the item loader. No tokenizer needed:
+    only ids and ranks are used, so the source decoder is a stub."""
+    from semantic_inputs import load_judge_items, verify_frozen
+    items: list[dict] = []
+    lexical: dict[str, float] = {}
+    for task in tasks:
+        verify_frozen(PILOT_RUNS[task])
+        items += load_judge_items(PILOT_RUNS[task], PILOT_INPUT_IDS, lambda token_ids: "")
+        lexical.update(lexical_from_run(task, PILOT_RUNS[task], PILOT_INPUT_IDS))
+    return build_pools(items), lexical
+
+
+def main(argv=None) -> int:
+    args = _parse(argv)
+    out = resolve_out(args.out)
+    if out is None:
+        return _fail(f"refusing --out {args.out}: must resolve to <repo>/runs/p14-<name>[/...]")
+    required = (("protocol", args.protocol), ("Jev pilot records", args.jev_records),
+                ("second-judge uncertain records", args.second_uncertain),
+                ("calibration.json", args.calibration))
+    for label, path in required:
+        if not Path(path).is_file():
+            return _fail(f"required input not found: {label}: {path}")
+    protocol = json.loads(Path(args.protocol).read_text(encoding="utf-8"))
+    high, low = protocol["high"], protocol["low"]
+    calibration = json.loads(Path(args.calibration).read_text(encoding="utf-8"))
+
+    def optional(path, loader):
+        return loader(Path(path)) if Path(path).is_file() else None
+
+    pools, lexical = load_pilot()
+    analysis = analyze(
+        pools=pools, jev_records=_read_jsonl(args.jev_records),
+        second_uncertain=_read_jsonl(args.second_uncertain),
+        second_audit=optional(args.second_audit, _read_jsonl), lexical=lexical,
+        high=high, low=low, bootstrap_samples=args.bootstrap_samples,
+        bootstrap_seed=args.bootstrap_seed,
+        sample=optional(args.audit_sample, _read_jsonl),
+        queue=optional(args.queue, lambda p: json.loads(p.read_text(encoding="utf-8"))),
+        verdicts=optional(args.verdicts, _read_jsonl))
+    analysis["protocol"]["protocol_hash"] = protocol.get("protocol_hash")
+    analysis["calibration"] = {
+        "chosen": calibration.get("chosen"),
+        "max_false_pass": calibration.get("max_false_pass"),
+        "calibration_set_sha256": calibration.get("calibration_set_sha256"),
+        "jev_false_pass_table": calibration.get("table"),
+        "second_judge_false_pass": calibration.get("second_judge_false_pass"),
+    }
+    analysis["spend"] = spend_summary([
+        Path(args.jev_calibration), Path(args.second_calibration), Path(args.jev_records),
+        Path(args.second_uncertain), Path(args.second_audit)])
+    out.mkdir(parents=True, exist_ok=True)
+    write_json(out / "semantic-analysis.json", analysis)
+    print(f"wrote {out / 'semantic-analysis.json'}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
