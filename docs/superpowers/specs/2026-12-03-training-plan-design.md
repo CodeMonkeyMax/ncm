@@ -1,4 +1,4 @@
-# Training plan (design, not approved)
+# Training plan (design; owner decisions recorded 2026-12-03)
 
 Status: draft for owner review, 2026-12-03. Nothing in this document has been run. No GPU job is started by it.
 
@@ -210,6 +210,20 @@ The matched-compute question:
 6. T1: approve T1a (fine-tune, about 4.5 h), the 23-30 clue range, and the success thresholds in 3.3.
 7. Power: the draw threshold for the auto-stop, allowed hours for chunks, and whether one training lane may run beside eval lanes.
 8. T2: go or no-go after T1, and which question a WMT14 fine-tune should answer.
+
+### Owner answers (2026-12-03)
+
+1. T-1 and the `--checkpoint-dir` change: **approved**.
+2. Build our own trainer now: **yes**.
+3. Training set: **48k puzzles for now**.
+4. T0a first, T0b only on a second approval: **agreed**.
+5. Tokenizer retrain (T0-tok): **approved**.
+6. T1a, the 23-30 clue range and the 3.3 thresholds: **approved**.
+7. Power: the owner reports that three eval lanes at about 89% GPU utilisation (about 240 W) did not trip the UPS.
+   - Auto-stop: draw above **260 W** for 10 seconds, measured with a 500 ms sample interval.
+   - No hour limit was stated.
+   - Training runs beside eval lanes only if the measured total stays within that envelope.
+8. T2: **deferred**; revisit after T1.
 
 ## Sources
 
