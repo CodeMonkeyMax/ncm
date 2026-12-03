@@ -157,7 +157,8 @@ def context_for(task: str, input_row: dict[str, Any], split: str) -> dict[str, A
     return context
 
 
-def prepare_model(config: Any, checkpoint: Path, manifest: dict[str, Any]):
+def prepare_model(config: Any, checkpoint: Path, manifest: dict[str, Any],
+                  generator_path: Path | None = None):
     import torch
 
     if str(UPSTREAM) not in sys.path:
@@ -174,7 +175,9 @@ def prepare_model(config: Any, checkpoint: Path, manifest: dict[str, Any]):
     tokenizer = VQVAETokenizer.from_config(config.tokenizer)
     tokenizer.vqvae = tokenizer.vqvae.cuda().eval()
     model = NextConceptTransformer(vqvae_local=tokenizer.vqvae, config=config.model).cuda()
-    state = torch.load(checkpoint / config.checkpoints.generator, map_location="cpu", weights_only=False)
+    # Released generator, or (training plan) our own trained weights on the released tokenizer.
+    state = torch.load(generator_path or checkpoint / config.checkpoints.generator, map_location="cpu",
+                       weights_only=False)
     model.load_state_dict(state["model"], strict=True)
     model.eval()
 
@@ -226,6 +229,8 @@ def main() -> None:
     parser.add_argument("--greedy-baseline", action="store_true")
     parser.add_argument("--gpu", type=int, default=0)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--generator", type=Path, default=None,
+                        help="trained generator .pt ({'model': state_dict}) used with the released tokenizer")
     args = parser.parse_args()
     if not run_id_valid(args.run_id):
         parser.error("--run-id may contain only letters, digits, hyphens and underscores")
@@ -291,9 +296,11 @@ def main() -> None:
         "split": args.split,
         "upstream_commit": manifest["upstream"]["commit"],
         "config_sha256": digest(config_path),
-        "generator_sha256": digest(CHECKPOINTS / args.task / "generator.pt")
-        if not is_sudoku(args.task) else
-        digest(CHECKPOINTS / sudoku_path(args.task) / "generator.pt"),
+        "generator_sha256": digest(args.generator) if args.generator else (
+            digest(CHECKPOINTS / args.task / "generator.pt")
+            if not is_sudoku(args.task) else
+            digest(CHECKPOINTS / sudoku_path(args.task) / "generator.pt")),
+        **({"generator_path": str(args.generator.resolve())} if args.generator else {}),
         "inputs_path": str(inputs_path),
         "inputs_sha256": digest(inputs_path),
         "dataset_manifest_path": str(dataset_manifest_path),
@@ -359,7 +366,7 @@ def main() -> None:
         model_load_started = datetime.now(timezone.utc).isoformat()
         model_load_timer = time.perf_counter()
         torch, model, tokenizer, pre_tokenizer, pre_tokenizer_model, allowance = prepare_model(
-            config, CHECKPOINTS / checkpoint_rel, manifest,
+            config, CHECKPOINTS / checkpoint_rel, manifest, args.generator,
         )
         model_load_seconds = time.perf_counter() - model_load_timer
         config.generation.temperature = temperature
