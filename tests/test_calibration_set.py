@@ -130,5 +130,56 @@ class CalibrationSetTests(unittest.TestCase):
         self.assertEqual(case["candidate"], "the council voted")
 
 
+    def test_dropped_clause_ignores_thousands_separator_comma(self):
+        row = {"input_id": 0, "source": "s", "reference": "Voters earning less than $35,000 a year said they were unable to get the card."}
+        cases = make_cases("xsum", [row, OTHER], 7)
+        self.assertEqual([c for c in cases if c["input_id"] == 0 and c["fault_type"] == "dropped_clause"], [])
+        row = {"input_id": 0, "source": "s", "reference": "Voters earning less than $35,000; many citizens, however, said they were unable to get the card."}
+        case = [c for c in make_cases("xsum", [row, OTHER], 7) if c["input_id"] == 0 and c["fault_type"] == "dropped_clause"]
+        for c in case:
+            self.assertNotRegex(c["candidate"], r"\d$")
+
+    def test_entity_swap_rejects_near_duplicates(self):
+        row = {"input_id": 0, "source": "s", "reference": "These measures limit the Hispanic vote in many States."}
+        others = [
+            {"input_id": 1, "source": "x", "reference": "It affects Hispanics in Ohio."},
+            {"input_id": 2, "source": "x", "reference": "Police said the Hispanic Americans acted."},
+        ]
+        for seed in range(20):
+            for c in make_cases("xsum", [row] + others, seed):
+                if c["input_id"] == 0 and c["fault_type"] == "entity_swap":
+                    self.assertIn("Ohio", c["candidate"])
+                    self.assertNotIn("Americans", c["candidate"])
+                    self.assertNotIn("Hispanics", c["candidate"])
+
+    def test_entity_swap_rejects_entity_in_own_reference(self):
+        row = {"input_id": 0, "source": "s", "reference": "Fire hit Leeds near York on Monday."}
+        other = {"input_id": 1, "source": "x", "reference": "Police in York said it was arson."}
+        cases = make_cases("xsum", [row, other], 7)
+        self.assertEqual([c for c in cases if c["input_id"] == 0 and c["fault_type"] == "entity_swap"], [])
+
+    def test_entities_strip_possessive_and_skip_months_and_first_word(self):
+        row = {"input_id": 0, "source": "s", "reference": "In March the Leeds's team won."}
+        other = {"input_id": 1, "source": "x", "reference": "Fire hit Glasgow's centre."}
+        case = [c for c in make_cases("xsum", [row, other], 7) if c["input_id"] == 0 and c["fault_type"] == "entity_swap"][0]
+        self.assertEqual(case["candidate"], "In March the Glasgow's team won.")
+        month_only = {"input_id": 0, "source": "s", "reference": "Work began in March."}
+        cases = make_cases("xsum", [month_only, other], 7)
+        self.assertEqual([c for c in cases if c["input_id"] == 0 and c["fault_type"] == "entity_swap"], [])
+
+    def test_negation_skipped_for_or_not_and_not_only(self):
+        for text in ("They will decide whether or not to go.", "It was not only cold but wet."):
+            row = {"input_id": 0, "source": "s", "reference": text}
+            cases, skips = make_cases_with_skips("xsum", [row, OTHER], 7)
+            self.assertNotIn("negation_flip", {c["fault_type"] for c in cases if c["input_id"] == 0})
+            self.assertIn("negation_flip", [s["fault_type"] for s in skips if s["input_id"] == 0])
+
+    def test_surface_keeps_acronym_and_pronoun_case(self):
+        for text, expected in (("US forces left.", "US forces left"), ("I left early.", "I left early")):
+            row = {"input_id": 0, "source": "s", "reference": text}
+            case = by_fault(make_cases("xsum", [row, OTHER], 7), "surface")[0]
+            self.assertEqual(case["candidate"], expected)
+
+
 if __name__ == "__main__":
     unittest.main()

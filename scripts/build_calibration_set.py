@@ -90,6 +90,10 @@ def negation_flip(row: dict, rows: list[dict], rng: random.Random) -> tuple[str 
     text = row["reference"]
     match = NEGATION.search(text)
     if match:
+        before = text[: match.start()].lower().rstrip()
+        after = text[match.end():].lower().lstrip()
+        if before.endswith(" or") or after.startswith(("only", "just")):
+            return None, "negation is part of 'or not' / 'not only'"
         out = _remove_negation(text, match)
         if out and out != text:
             return out, ""
@@ -105,16 +109,35 @@ def negation_flip(row: dict, rows: list[dict], rng: random.Random) -> tuple[str 
     return None, "no negation or auxiliary"
 
 
-def _entities(text: str) -> list[str]:
+MONTHS = {
+    "January", "February", "March", "April", "May", "June", "July",
+    "August", "September", "October", "November", "December",
+}
+POSSESSIVE = re.compile(r"['’]s$")
+
+
+def _stem(token: str) -> str:
+    return re.sub(r"s$", "", token.lower())
+
+
+def _near_duplicate(a: str, b: str) -> bool:
+    x, y = a.lower(), b.lower()
+    if x in y or y in x:
+        return True
+    return bool({_stem(t) for t in x.split()} & {_stem(t) for t in y.split()})
+
+
+def _entities(text: str) -> list[tuple[int, str]]:
     found = []
+    first_word = text.split()[0] if text.split() else ""
     for match in CAPITAL_RUN.finditer(text):
         if match.start() == 0:
             continue
-        run = match.group()
+        run = POSSESSIVE.sub("", match.group())
         before = text[: match.start()].rstrip()
         if before.endswith((".", "!", "?")) and " " not in run:
             continue
-        if run in NOT_ENTITY:
+        if run in NOT_ENTITY or run in MONTHS or run == first_word:
             continue
         found.append((match.start(), run))
     return found
@@ -131,7 +154,11 @@ def entity_swap(row: dict, rows: list[dict], rng: random.Random) -> tuple[str | 
         if other["input_id"] == row["input_id"]:
             continue
         for _, entity in _entities(other["reference"]):
-            if entity not in row["source"] and entity not in text and entity != run:
+            if (
+                entity not in row["source"]
+                and entity.lower() not in text.lower()
+                and not _near_duplicate(entity, run)
+            ):
                 pool.add(entity)
     if not pool:
         return None, "no unused entity from other references"
@@ -156,9 +183,10 @@ def borrowed_sentence(row: dict, rows: list[dict], rng: random.Random) -> tuple[
 
 def dropped_clause(row: dict, rows: list[dict], rng: random.Random) -> tuple[str | None, str]:
     text = row["reference"].rstrip()
-    if "," not in text:
-        return None, "no comma"
-    head, _, rest = text.rpartition(",")
+    commas = list(re.finditer(r",\s", text))
+    if not commas:
+        return None, "no comma followed by whitespace"
+    head, rest = text[: commas[-1].start()], text[commas[-1].end():]
     if len(rest.split()) < 5:
         return None, "remainder under 5 words"
     if len(head.split()) < 5:
@@ -179,7 +207,10 @@ RULES = {
 
 def surface_variant(text: str) -> str:
     out = text.rstrip()
-    if out[:1].isupper():
+    first = out.split(" ")[0].rstrip(".,;:")
+    if first == "I" or (len(first) > 1 and first.isupper()):
+        pass  # acronym or "I": keep case, vary only the final punctuation
+    elif out[:1].isupper():
         out = out[0].lower() + out[1:]
     elif out[:1].isalpha():
         out = out[0].upper() + out[1:]
