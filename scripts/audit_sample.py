@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from analyze_phase1 import _per_candidate_metrics, write_json
-from judge_jev import PILOT_INPUT_IDS, PILOT_RUNS, ROOT, resolve_out
+from judge_jev import PILOT_INPUT_IDS, PILOT_RUNS, ROOT, STAGE_INPUT_IDS, resolve_out
 from semantic_protocol import check_thresholds, decide_jev
 
 STRATA = ("low_lexical_pass", "other_pass", "fail")
@@ -220,6 +220,9 @@ def _parse(argv):
     p.add_argument("--second-records", default=str(DEFAULT_SECOND_RECORDS))
     p.add_argument("--protocol", default=str(PROTOCOL_PATH))
     p.add_argument("--force", action="store_true", help="redraw and overwrite an existing sample")
+    p.add_argument("--stage", choices=tuple(STAGE_INPUT_IDS), default="pilot",
+                   help="held-out item set the Jev records cover (default pilot)")
+    p.add_argument("--task", choices=("xsum", "wmt14", "both"), default="both")
     p.add_argument("--allow-missing", action="store_true",
                    help="sample even if the Jev records miss expected pilot items")
     return p.parse_args(argv)
@@ -271,7 +274,10 @@ def main(argv=None) -> int:
         if sample_path.exists() and not args.force:
             return _fail(f"{sample_path} already exists; refusing to overwrite the audit sample "
                          "(pass --force to redraw it)")
-        lexical = compute_lexical()  # keys: every expected pilot item (inputs 0-24, all ranks)
+        tasks = ("xsum", "wmt14") if args.task == "both" else (args.task,)
+        # keys: every expected item of the stage (all inputs and ranks of the chosen tasks)
+        lexical = compute_lexical(tasks, STAGE_INPUT_IDS[args.stage])
+        jev_records = [r for r in jev_records if r.get("task") in tasks]
         have = {r["item_id"] for r in jev_records}
         missing = Counter(item_id.split(":", 1)[0] for item_id in lexical if item_id not in have)
         if missing and not args.allow_missing:

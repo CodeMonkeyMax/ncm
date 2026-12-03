@@ -23,7 +23,8 @@ from judge_cache import (
     JudgeCache, SpendCapReached, SpendMeter, second_cost, spent_from_cache, stage_view, write_records,
 )
 from judge_jev import (
-    BYTES_PER_TOKEN, EstimateExceeded, ROOT, _safe_name, load_items, resolve_out, select_items,
+    BYTES_PER_TOKEN, STAGE_INPUT_IDS, EstimateExceeded, ROOT, _safe_name, load_items, resolve_out,
+    select_items,
 )
 from semantic_protocol import (
     QUESTION_IDS, SECOND_EFFORT, SECOND_JUDGE_SCHEMA, SECOND_MAX_TOKENS, SECOND_MODEL,
@@ -441,6 +442,11 @@ def _parse(argv):
     p.add_argument("--cap-usd", type=float, required=True)
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--jev-records", default=str(DEFAULT_JEV_RECORDS))
+    p.add_argument("--stage", choices=tuple(STAGE_INPUT_IDS), default="pilot",
+                   help="held-out item set for the uncertain and audit groups (default pilot)")
+    p.add_argument("--task", choices=("xsum", "wmt14", "both"), default="both",
+                   help="tasks for the uncertain and audit groups (default both)")
+    p.add_argument("--audit-sample", default=str(AUDIT_SAMPLE))
     p.add_argument("--poll-seconds", type=float, default=60)
     p.add_argument("--limit", type=int, default=None,
                    help="probe: judge only N items (round-robin over task, then kind/fault)")
@@ -488,6 +494,7 @@ def main(argv=None) -> int:
     if args.group == "calibration":
         items = load_items("calibration", tasks)
     else:
+        tasks = ["xsum", "wmt14"] if args.task == "both" else [args.task]
         # Held-out scoring is gated by the freeze; a dry run only warns.
         protocol, problem = load_frozen_protocol(protocol_path, "second", tasks)
         if problem and not args.dry_run:
@@ -501,13 +508,13 @@ def main(argv=None) -> int:
                              "the uncertain group needs its thresholds")
             if not jev_path.exists():
                 return _fail(f"Jev records not found: {jev_path}")
-        elif not AUDIT_SAMPLE.exists():
-            return _fail(f"audit sample not found: {AUDIT_SAMPLE} (run Task 8 first)")
-        lookup = {i["item_id"]: i for i in load_items("pilot", tasks)}
+        elif not Path(args.audit_sample).exists():
+            return _fail(f"audit sample not found: {args.audit_sample} (run Task 8 first)")
+        lookup = {i["item_id"]: i for i in load_items(args.stage, tasks)}
         if args.group == "uncertain":
             items = select_uncertain(_read_jsonl(jev_path), protocol["high"], protocol["low"], lookup)
         else:
-            items = resolve_rows(_read_jsonl(AUDIT_SAMPLE), lookup)
+            items = resolve_rows(_read_jsonl(Path(args.audit_sample)), lookup)
     stage_items = [i for i in items if not i.get("skip_reason")]  # the stage's full item set
     items = select_items(stage_items, args.limit)
     cache = JudgeCache(out / "cache.jsonl")

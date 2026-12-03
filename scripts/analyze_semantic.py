@@ -27,7 +27,7 @@ from typing import Any
 from analyze_phase1 import _per_candidate_metrics, bootstrap_mean_interval, write_json
 from audit_sample import build_review_queue, read_records, reweighted_disagreement
 from calibrate_thresholds import GRID_HIGH, GRID_LOW
-from judge_jev import PILOT_INPUT_IDS, PILOT_RUNS, ROOT, resolve_out
+from judge_jev import PILOT_INPUT_IDS, PILOT_RUNS, ROOT, STAGE_INPUT_IDS, resolve_out
 from semantic_protocol import check_thresholds, decide_jev, load_frozen_protocol
 
 K_VALUES = (1, 4, 16, 64)
@@ -426,7 +426,7 @@ def analyze(*, pools: dict[str, dict[int, list[str]]], jev_records: list[dict],
             lexical: dict[str, float], high: float, low: float,
             bootstrap_samples: int = BOOTSTRAP_SAMPLES, bootstrap_seed: int = BOOTSTRAP_SEED,
             ks=K_VALUES, sample: list[dict] | None = None, queue: list[str] | None = None,
-            verdicts: list[dict] | None = None) -> dict:
+            verdicts: list[dict] | None = None, input_ids=PILOT_INPUT_IDS) -> dict:
     jev_by_id = _index(jev_records)
     uncertain_by_id = _index(second_uncertain)  # the only second-judge records used to resolve
     audit_by_id = _index(second_audit) if second_audit is not None else None
@@ -434,7 +434,7 @@ def analyze(*, pools: dict[str, dict[int, list[str]]], jev_records: list[dict],
         "schema_version": 1,
         "labels": dict(LABELS),
         "protocol": {"high": high, "low": low},
-        "pilot": {"input_ids": list(PILOT_INPUT_IDS), "ks": list(ks)},
+        "pilot": {"input_ids": list(input_ids), "ks": list(ks)},
         "bootstrap": {"method": "input-level resampling, analyze_phase1.bootstrap_mean_interval",
                       "samples": bootstrap_samples, "seed": bootstrap_seed,
                       "seed_per_point": "seed + k + curve_index"},
@@ -481,11 +481,11 @@ def analyze(*, pools: dict[str, dict[int, list[str]]], jev_records: list[dict],
 
 # ---- CLI ---------------------------------------------------------------------------
 
-def validate_pools(pools: dict, input_ids=None, candidates: int | None = None) -> None:
+def validate_pools(pools: dict, input_ids=None, candidates: int | None = None, tasks=TASKS) -> None:
     """Every task needs the expected inputs, each with the expected candidate count."""
     input_ids = EXPECTED_INPUTS if input_ids is None else input_ids
     candidates = EXPECTED_CANDIDATES if candidates is None else candidates
-    for task in TASKS:
+    for task in tasks:
         if task not in pools:
             raise AnalysisInputError(f"task {task}: no pilot items found")
         missing = sorted(set(input_ids) - set(pools[task]))
@@ -529,6 +529,9 @@ def _parse(argv, root: Path = ROOT):
         p.add_argument(f"--{flag}", default=str(defaults[key]))
     p.add_argument("--allow-missing", action="store_true",
                    help="analyze even if Jev pilot records miss expected items (they count as not-pass)")
+    p.add_argument("--stage", choices=tuple(STAGE_INPUT_IDS), default="pilot",
+                   help="held-out item set to analyze (default pilot: inputs 0-24)")
+    p.add_argument("--task", choices=("xsum", "wmt14", "both"), default="both")
     p.add_argument("--bootstrap-samples", type=int, default=BOOTSTRAP_SAMPLES)
     p.add_argument("--bootstrap-seed", type=int, default=BOOTSTRAP_SEED)
     return p.parse_args(argv)
@@ -544,7 +547,7 @@ def _resolve_out(value: str, root: Path) -> Path | None:
     return resolved if parts and parts[0].startswith("p14-") else None
 
 
-def load_pilot(tasks=TASKS) -> tuple[dict, dict]:
+def load_pilot(tasks=TASKS, input_ids=PILOT_INPUT_IDS) -> tuple[dict, dict]:
     """(pools, lexical) from the frozen pilot runs, via the item loader. No tokenizer needed:
     only ids and ranks are used, so the source decoder is a stub."""
     from semantic_inputs import load_judge_items, verify_frozen
@@ -552,8 +555,8 @@ def load_pilot(tasks=TASKS) -> tuple[dict, dict]:
     lexical: dict[str, float] = {}
     for task in tasks:
         verify_frozen(PILOT_RUNS[task])
-        items += load_judge_items(PILOT_RUNS[task], PILOT_INPUT_IDS, lambda token_ids: "")
-        lexical.update(lexical_from_run(task, PILOT_RUNS[task], PILOT_INPUT_IDS))
+        items += load_judge_items(PILOT_RUNS[task], input_ids, lambda token_ids: "")
+        lexical.update(lexical_from_run(task, PILOT_RUNS[task], input_ids))
     return build_pools(items), lexical
 
 
@@ -597,14 +600,17 @@ def main(argv=None, root: Path = ROOT) -> int:
         return _fail(f"records were made with a request_hash that differs from the frozen "
                      f"protocol's ({counts}); refusing to analyze")
 
-    pools, lexical = load_pilot()
+    tasks = TASKS if args.task == "both" else (args.task,)
+    # The pilot keeps its module-level expectation (tests narrow it); other stages use their ids.
+    input_ids = EXPECTED_INPUTS if args.stage == "pilot" else tuple(STAGE_INPUT_IDS[args.stage])
+    pools, lexical = load_pilot(tasks, input_ids)
     try:
-        validate_pools(pools)
+        validate_pools(pools, input_ids, tasks=tasks)
     except AnalysisInputError as exc:
         return _fail(f"pilot pools have the wrong shape: {exc}")
     have = {r["item_id"] for r in jev_records}
     missing = {task: sum(1 for ids in pools[task].values() for i in ids if i not in have)
-               for task in TASKS}
+               for task in tasks}
     if any(missing.values()) and not args.allow_missing:
         return _fail(f"Jev pilot records are missing expected items (per task: {missing}); "
                      "finish the Jev pilot stage, or pass --allow-missing to analyze anyway")
@@ -616,7 +622,7 @@ def main(argv=None, root: Path = ROOT) -> int:
         bootstrap_seed=args.bootstrap_seed,
         sample=optional(args.audit_sample, _read_jsonl),
         queue=optional(args.queue, lambda p: json.loads(p.read_text(encoding="utf-8"))),
-        verdicts=optional(args.verdicts, _read_jsonl), ks=K_VALUES)
+        verdicts=optional(args.verdicts, _read_jsonl), ks=K_VALUES, input_ids=input_ids)
     analysis["protocol"]["protocol_hash"] = protocol.get("protocol_hash")
     analysis["calibration"] = {
         "chosen": chosen,

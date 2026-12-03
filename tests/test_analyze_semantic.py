@@ -525,7 +525,7 @@ class EndToEndTests(unittest.TestCase):
         pools = build_pools(items)
         names = ("load_pilot", "EXPECTED_INPUTS", "EXPECTED_CANDIDATES", "K_VALUES")
         saved = {n: getattr(analyze_semantic, n) for n in names}
-        analyze_semantic.load_pilot = lambda tasks=analyze_semantic.TASKS: (pools, lexical)
+        analyze_semantic.load_pilot = lambda tasks=analyze_semantic.TASKS, input_ids=None: (pools, lexical)
         analyze_semantic.EXPECTED_INPUTS, analyze_semantic.EXPECTED_CANDIDATES = (0, 1), 4
         analyze_semantic.K_VALUES = (1, 4)
         err = io.StringIO()
@@ -675,7 +675,7 @@ class EndToEndTests(unittest.TestCase):
                                                           and i["candidate_rank"] == 3)])
             saved = (analyze_semantic.load_pilot, analyze_semantic.EXPECTED_INPUTS,
                      analyze_semantic.EXPECTED_CANDIDATES)
-            analyze_semantic.load_pilot = lambda tasks=analyze_semantic.TASKS: (pools, lexical)
+            analyze_semantic.load_pilot = lambda tasks=analyze_semantic.TASKS, input_ids=None: (pools, lexical)
             analyze_semantic.EXPECTED_INPUTS, analyze_semantic.EXPECTED_CANDIDATES = (0, 1), 4
             err = io.StringIO()
             try:

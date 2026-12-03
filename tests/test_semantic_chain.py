@@ -174,7 +174,7 @@ class SemanticChainTest(unittest.TestCase):
             (judge_second, "make_client", lambda: self.second_client),
             (judge_second, "AUDIT_SAMPLE", root / "runs" / "p14-audit-v1" / "sample.jsonl"),
             (audit_sample, "compute_lexical", lambda *a, **k: dict(self.lexical)),
-            (analyze_semantic, "load_pilot", lambda tasks=TASKS: (pools, dict(self.lexical))),
+            (analyze_semantic, "load_pilot", lambda tasks=TASKS, input_ids=None: (pools, dict(self.lexical))),
             (analyze_semantic, "EXPECTED_INPUTS", (0, 1)),
             (analyze_semantic, "EXPECTED_CANDIDATES", 4),
             (analyze_semantic, "K_VALUES", (1, 4)),

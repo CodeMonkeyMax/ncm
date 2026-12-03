@@ -43,6 +43,9 @@ PILOT_RUNS = {
     "wmt14": ROOT / "runs" / "p13-wmt14-test200-k64-v1",
 }
 PILOT_INPUT_IDS = range(25)
+# Held-out stages: the pilot (stage 2-3) and the full 200-input pool (stage 4). The full
+# stage contains the pilot inputs, so its cache can be seeded from the pilot's cache.
+STAGE_INPUT_IDS = {"pilot": PILOT_INPUT_IDS, "full": range(200)}
 PROTOCOL_PATH = ROOT / "configs" / "phase1" / "semantic-protocol.json"
 # Conservative: one token per 2 UTF-8 bytes. English BPE averages about 4 bytes
 # per token and German about 3, so this overestimates and never undercounts.
@@ -249,6 +252,8 @@ def load_items(stage: str, tasks: list[str], ids_only: bool = False) -> list[dic
         rows = [json.loads(line) for line in CALIBRATION_CASES.read_text(encoding="utf-8").splitlines()
                 if line.strip()]
         return [r for r in rows if r["task"] in tasks]
+    if stage not in STAGE_INPUT_IDS:
+        raise ValueError(f"unknown stage {stage!r}")
     from semantic_inputs import gpt2_decoder, load_judge_items, verify_frozen
     if ids_only:
         decode = lambda token_ids: ""  # noqa: E731
@@ -257,7 +262,7 @@ def load_items(stage: str, tasks: list[str], ids_only: bool = False) -> list[dic
     items: list[dict] = []
     for task in tasks:
         verify_frozen(PILOT_RUNS[task])
-        items += load_judge_items(PILOT_RUNS[task], PILOT_INPUT_IDS, decode)
+        items += load_judge_items(PILOT_RUNS[task], STAGE_INPUT_IDS[stage], decode)
     return items
 
 
@@ -280,7 +285,7 @@ def make_client():
 
 def _parse(argv):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--items", choices=("calibration", "pilot"), required=True)
+    p.add_argument("--items", choices=("calibration", *STAGE_INPUT_IDS), required=True)
     p.add_argument("--task", choices=("xsum", "wmt14", "both"), required=True)
     p.add_argument("--out", required=True, help="output dir, must start with runs/p14-")
     p.add_argument("--cap-usd", type=float, required=True)
@@ -312,7 +317,7 @@ def main(argv=None) -> int:
         print("--limit must be a positive integer", file=sys.stderr)
         return 2
     tasks = ["xsum", "wmt14"] if args.task == "both" else [args.task]
-    if args.items == "pilot":  # held-out scoring is gated by the freeze; calibration is not
+    if args.items != "calibration":  # held-out scoring is gated by the freeze; calibration is not
         protocol_path = _resolve_input(args.protocol) if args.protocol else PROTOCOL_PATH
         _, problem = load_frozen_protocol(protocol_path, "jev", tasks)
         if problem and not args.dry_run:
