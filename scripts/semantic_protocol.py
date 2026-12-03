@@ -138,9 +138,7 @@ SECOND_JUDGE_SCHEMA = {
 
 
 def _question_block(d):
-    return (f"{d['instructions']}
-   Answer yes when: {d['true']}
-"
+    return (f"{d['instructions']}\n   Answer yes when: {d['true']}\n"
             f"   Answer no when: {d['false']}")
 
 
