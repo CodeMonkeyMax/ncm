@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import pickle
 import random
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,9 @@ ARTIFACTS = ROOT / "configs" / "phase0" / "artifacts.json"
 OUTPUT = ROOT / ".local" / "artifacts" / "phase1-dev" / "prepared"
 SUDOKU_SEED = 20261112
 SUDOKU_CLUES = 40
+DATASETS_REPO = "hazyresearch/ncm-datasets"
+RELEASED_DEV_LEVELS = ("sudoku-medium", "sudoku-hard")
+RELEASED_DEV_START = 1000
 ALL_DIGITS = (1 << 9) - 1
 
 
@@ -152,6 +156,54 @@ def sudoku_examples(count: int, seed: int) -> tuple[list[dict[str, Any]], list[d
     return inputs, references
 
 
+def released_sudoku_examples(
+    task: str, count: int, start: int = RELEASED_DEV_START, manifest: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """Take released puzzles start..start+count-1 of one level as a development split.
+
+    Test evaluation uses puzzles 0-199, so start must be at least 200. Development
+    input_id i is released puzzle start+i; the offset is kept in the source record.
+    """
+    if start < 200:
+        raise ValueError("development puzzles must not overlap test puzzles 0-199")
+    manifest = manifest or json.loads(ARTIFACTS.read_text(encoding="utf-8"))
+    section = next(value for value in manifest.values()
+                   if isinstance(value, dict) and value.get("repo") == DATASETS_REPO)
+    level = task.split("-", 1)[1]
+    pinned = {entry["path"]: entry for entry in section["files"]}
+    loaded = {}
+    for name in ("puzzles.pickle", "solutions.pickle"):
+        rel = f"sudoku/{level}/{name}"
+        data = (ROOT / section["local_dir"] / rel).read_bytes()
+        if sha256(data) != pinned[rel]["sha256"]:
+            raise RuntimeError(f"{rel} does not match its pinned sha256")
+        loaded[name] = pickle.loads(data)
+    puzzles, solutions = loaded["puzzles.pickle"], loaded["solutions.pickle"]
+    if start + count > len(puzzles):
+        raise ValueError(f"only {len(puzzles)} released {task} puzzles")
+    inputs, references = [], []
+    for input_id in range(count):
+        source = [int(token) for token in puzzles[start + input_id]]
+        solution = [int(token) for token in solutions[start + input_id]]
+        cells = [token for token in source if token not in (10, 11)]
+        digits = [token for token in solution if token != 10]
+        if len(cells) != 81 or len(digits) != 81 or source[0] != 11 or source[-1] != 11:
+            raise ValueError(f"malformed released {task} puzzle {start + input_id}")
+        if any(clue and clue != digit for clue, digit in zip(cells, digits)):
+            raise ValueError(f"solution does not keep the clues of {task} puzzle {start + input_id}")
+        target = "|".join("".join(str(d) for d in digits[row * 9:(row + 1) * 9]) for row in range(9))
+        inputs.append({"task": task, "split": "validation", "input_id": input_id, "source": source})
+        references.append({"task": task, "split": "validation", "input_id": input_id,
+                           "example_id": f"{task}:validation:{input_id}",
+                           "reference_id": f"{task}:validation:{input_id}",
+                           "text": target})
+    source_spec = {"source": "released puzzles of this level, disjoint from test puzzles 0-199",
+                   "repo": DATASETS_REPO, "revision": section.get("revision"),
+                   "file": f"sudoku/{level}/puzzles.pickle",
+                   "released_index_start": start, "released_index_stop": start + count}
+    return inputs, references, source_spec
+
+
 def _xsum_rows(spec: dict[str, Any], count: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     source = ROOT / spec["local_dir"] / spec["files"][0]["path"]
     table = parquet.read_table(source, columns=["document", "summary", "id"])
@@ -227,6 +279,8 @@ def main() -> None:
         {"source": "deterministic synthetic Sudoku generation",
          "seed": SUDOKU_SEED, "clues_per_puzzle": SUDOKU_CLUES},
     )
+    for task in RELEASED_DEV_LEVELS:
+        _write_prepared(task, *released_sudoku_examples(task, args.n, manifest=manifest))
 
 
 def _write_prepared(

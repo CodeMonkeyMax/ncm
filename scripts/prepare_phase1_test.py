@@ -14,6 +14,8 @@ OUTPUT = ROOT / ".local" / "artifacts" / "phase1-heldout" / "prepared"
 BASELINE_RUNS = {
     "xsum": "p05-xsum-n200-rtx3080-v1",
     "sudoku-easy": "p05-sudoku-n200-rtx3080-v1",
+    "sudoku-medium": "p16-sudoku-medium-greedy-n200-v1",
+    "sudoku-hard": "p16-sudoku-hard-greedy-n200-v1",
     "wmt14": "p05-wmt14-n200-rtx3080-v1",
 }
 

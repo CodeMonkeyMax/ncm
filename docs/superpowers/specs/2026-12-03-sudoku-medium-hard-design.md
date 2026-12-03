@@ -63,6 +63,31 @@ Each step follows the Phase 0/1 procedure already used for easy, with the same s
 - **Report a level as showing candidate-scaling headroom if** Oracle@64 minus greedy has a 95% bootstrap interval excluding zero.
 - **Report negative results** in full, including a level where sampling degrades validity more than it helps.
 
+## 5a. Results so far and calibration rule (fixed 2026-12-03, before any dev sampling)
+
+**Greedy baselines (test puzzles 0-199, independently rescored):**
+
+| Level | Solved | Cell accuracy | Decision |
+|---|---:|---:|---|
+| medium | 195/200 (97.5%) | 99.91% | Above 95%: stop. Report as headroom-limited, like easy. |
+| hard | 169/200 (84.5%) | 98.36% | At or below 95%: calibrate and sweep. |
+
+**Development set check:** none of the 50 dev puzzles (1000-1049) or their solution grids appears in test puzzles 0-199.
+
+**Calibration (hard only).** Dev puzzles 1000-1049, seed 20261112, replicate 0, K=4.
+
+1. Run greedy on dev first (`--greedy-baseline`, K=1). Call its exact rate G.
+2. Grid: `top_k=0`, `top_p=0.95`, temperature 1.0, 1.5, 2.1 and 2.5.
+3. **Default:** temperature 2.1 (easy's frozen setting). This keeps the levels comparable.
+4. Switch away from the default only if another configuration solves at least **3 more dev puzzles at Oracle@4**, and it meets both conditions below. The default must meet them too:
+   - 0 errors;
+   - K=1 (rank 0) exact rate at least G − 10 points.
+
+   On a tie, keep the default; after that, prefer the lower temperature.
+5. Repeat the chosen configuration with the same seed. Every candidate text and error field must match exactly. Then freeze it.
+
+Fifty puzzles is a small sample (one puzzle is 2 points). The margin stops noise from picking the configuration.
+
 ## 6. Out of scope
 
 Phase 2 selectors, more replicates, K=256 and LM1B size comparisons. LM1B (small/medium/large) is the natural Phase 4 test of "inference compute versus model size" but needs a quality measure. It gets its own proposal.
