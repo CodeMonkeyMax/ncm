@@ -60,6 +60,9 @@ Stage 4 (WMT14, 200 inputs) cost $9.87.
 
 - Draw 400 de-en segments from the newstest2017-2019 DA rows (system outputs, not NCM output).
   Stratify by DA z-score quartile, 100 per quartile, seed 20261203.
+- Amendment, made before any judging: keep only rows with 2 or more annotators (single-annotator
+  DA is noisy), news domain, and deduplicate (source, output) pairs. That leaves 22,532 eligible
+  rows.
 - Score each (source, reference, system output) with Jev and the second judge. Use the same
   questions as the NCM items.
 - Report:
