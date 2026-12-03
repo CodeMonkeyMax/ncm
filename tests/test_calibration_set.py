@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import build_calibration_set
 from build_calibration_set import FAULT_TYPES, make_cases, make_cases_with_skips
 
 ROWS = [
@@ -67,7 +68,7 @@ class CalibrationSetTests(unittest.TestCase):
         self.assertEqual(case["candidate"], "He should not have been given help.")
 
     def test_dropped_clause_skipped_when_kept_part_is_short(self):
-        row = {"input_id": 0, "source": "s", "reference": "Prior to 2004, no State required proof of citizenship to vote."}
+        row = {"input_id": 0, "source": "s", "reference": "Before last year, no town asked for any proof at all."}
         self.assertNotIn("dropped_clause", {c["fault_type"] for c in make_cases("xsum", [row, OTHER], 7) if c["input_id"] == 0})
 
     def test_negation_flip_skipped_without_applicable_form(self):
@@ -182,10 +183,32 @@ class CalibrationSetTests(unittest.TestCase):
 
 
     def test_entity_swap_rejects_same_referent_synonyms(self):
-        row = {"input_id": 0, "source": "s", "reference": "A majority of American governments passed new laws."}
+        row = {"input_id": 0, "source": "s", "reference": "Most American towns changed their rules."}
         other = {"input_id": 1, "source": "x", "reference": "Officials in the United States said it was fine."}
         cases = make_cases("xsum", [row, other], 7)
         self.assertEqual([c for c in cases if c["input_id"] == 0 and c["fault_type"] == "entity_swap"], [])
+
+
+class OutGuardTests(unittest.TestCase):
+    def test_out_outside_runs_p14_is_refused_before_any_work(self):
+        import contextlib
+        import io
+        import semantic_inputs
+        saved = semantic_inputs.gpt2_decoder
+
+        def boom():
+            raise AssertionError("the tokenizer must not load for a refused --out")
+        semantic_inputs.gpt2_decoder = boom
+        try:
+            for bad in ("runs/p13-x", "runs/p12-cal", "elsewhere/p14-x", "runs/p14-x/../p13-y"):
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(build_calibration_set.main(["--seed", "1", "--out", bad]), 2, bad)
+                self.assertIn("refusing --out", err.getvalue())
+        finally:
+            semantic_inputs.gpt2_decoder = saved
+        root = build_calibration_set.ROOT
+        self.assertEqual(build_calibration_set.resolve_out("runs/p14-calibration-set-v1"),
+                         (root / "runs" / "p14-calibration-set-v1").resolve())
 
 
 if __name__ == "__main__":

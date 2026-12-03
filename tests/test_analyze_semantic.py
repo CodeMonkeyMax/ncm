@@ -289,6 +289,52 @@ class ReviewTests(unittest.TestCase):
     def test_review_not_available_when_no_verdicts(self):
         out = review_outcomes(None, None, None, {}, {}, HIGH, LOW)
         self.assertEqual(out["status"], "not available")
+        self.assertEqual(out["adjusted_confident_error"]["status"], "not available")
+
+    def review_fixture(self):
+        task = "xsum"
+        sample, jev, second = [], [], []
+        for r in range(6):
+            sample.append({"item_id": item_id(task, 0, r), "task": task,
+                           "stratum": "other_pass" if r < 3 else "fail", "weight": 1})
+            jev.append(jrec(task, 0, r, "pass" if r < 3 else "fail"))
+            second.append(srec(task, 0, r, "fail" if r < 3 else "pass"))
+        queue = [item_id(task, 0, r) for r in range(5)]
+        verdicts = [  # r0 jev pass/second fail; r3, r4 jev fail/second pass
+            {"item_id": queue[0], "verdict": "error"},        # against jev
+            {"item_id": queue[1], "verdict": "correct"},      # against second
+            {"item_id": queue[2], "verdict": "cannot_tell"},  # not counted in n
+            {"item_id": queue[3], "verdict": "correct"},      # against jev
+            {"item_id": queue[4], "verdict": "error"},        # against second
+        ]
+        return queue, verdicts, sample, by_id(jev), by_id(second)
+
+    def test_adjusted_confident_error_is_computed_per_task_and_judge(self):
+        queue, verdicts, sample, jev, second = self.review_fixture()
+        out = review_outcomes(queue, verdicts, sample, jev, second, HIGH, LOW,
+                              disagreement_by_task={"xsum": {"weighted_rate": 0.3}})
+        adj = out["adjusted_confident_error"]
+        self.assertIn("lower bound", adj["formula"])
+        j, s = adj["tasks"]["xsum"]["jev"], adj["tasks"]["xsum"]["second"]
+        self.assertEqual((j["n"], j["n_against"]), (4, 2))
+        self.assertEqual((s["n"], s["n_against"]), (4, 2))
+        self.assertAlmostEqual(j["adjusted_confident_error"], 2 / 4 * 0.3)
+        self.assertIn("n=4", j["note"])
+        self.assertEqual(adj["tasks"]["wmt14"]["jev"]["status"], "not available")
+        verdicts[4]["verdict"] = "correct"  # now against jev
+        out = review_outcomes(queue, verdicts, sample, jev, second, HIGH, LOW,
+                              disagreement_by_task={"xsum": {"weighted_rate": 0.3}})
+        tasks = out["adjusted_confident_error"]["tasks"]["xsum"]
+        self.assertEqual((tasks["jev"]["n_against"], tasks["second"]["n_against"]), (3, 1))
+
+    def test_adjusted_confident_error_not_available_without_rate_or_audit(self):
+        queue, verdicts, sample, jev, second = self.review_fixture()
+        out = review_outcomes(queue, verdicts, sample, jev, second, HIGH, LOW)
+        self.assertEqual(out["adjusted_confident_error"]["tasks"]["xsum"]["jev"]["status"], "not available")
+        out = review_outcomes(queue, verdicts, sample, jev, None, HIGH, LOW,
+                              disagreement_by_task={"xsum": {"weighted_rate": 0.3}})
+        self.assertEqual(out["adjusted_confident_error"]["tasks"]["xsum"]["second"]["status"],
+                         "not available")
 
 
 class SpendTests(unittest.TestCase):
@@ -332,6 +378,35 @@ class SpendTests(unittest.TestCase):
         self.assertIsNone(sec["latency_mean_s"])
         self.assertAlmostEqual(got["per_judge"]["second"]["cost_usd"], 1.2)
         self.assertEqual(got["not_available"], [str(root / "p14-missing" / "cache.jsonl")])
+
+
+class ProbeSpendTests(unittest.TestCase):
+    def test_probe_stages_and_split_caches_are_included_and_labelled(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            row = {"item_id": "a", "judge": "jev", "input_tokens": 10, "cost_usd": 0.5,
+                   "reused_from": None, "skip_reason": None, "error": None}
+            write_jsonl(root / "p14-jev-pilot-v1" / "cache.jsonl", [row])
+            write_jsonl(root / "p14-jev-probe-v1" / "cache.jsonl", [row])
+            write_jsonl(root / "p14-jev-probe-v1" / "cache-split.jsonl", [row, row])
+            write_jsonl(root / "p14-second-probe-v1" / "cache.jsonl",
+                        [dict(row, judge="second", output_tokens=7, cost_usd=0.25)])
+            got = spend_summary(
+                [root / "p14-jev-pilot-v1" / "cache.jsonl"],
+                optional_paths=[root / "p14-jev-probe-v1" / "cache.jsonl",
+                                root / "p14-jev-probe-v1" / "cache-split.jsonl",
+                                root / "p14-second-probe-v1" / "cache.jsonl",
+                                root / "p14-jev-pilot-v1" / "cache-split.jsonl"])  # absent
+        stages = got["stages"]
+        self.assertEqual(set(stages), {"p14-jev-pilot-v1", "p14-jev-probe-v1",
+                                       "p14-jev-probe-v1:split", "p14-second-probe-v1"})
+        self.assertFalse(stages["p14-jev-pilot-v1"]["probe"])
+        for name in ("p14-jev-probe-v1", "p14-jev-probe-v1:split", "p14-second-probe-v1"):
+            self.assertTrue(stages[name]["probe"], name)
+        self.assertEqual(stages["p14-jev-probe-v1:split"]["requests"], 2)
+        self.assertEqual(stages["p14-second-probe-v1"]["judge"], "second")
+        self.assertAlmostEqual(got["per_judge"]["jev"]["cost_usd"], 2.0)
+        self.assertEqual(got["not_available"], [])
 
 
 class ReviewAgreementAvailabilityTests(unittest.TestCase):

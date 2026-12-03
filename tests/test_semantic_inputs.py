@@ -88,15 +88,15 @@ class SemanticInputsTest(unittest.TestCase):
         a1 = by_id["xsum:test:1:candidate:0"]
         self.assertNotEqual(a0, a1)
         self.assertNotEqual(a0, by_id["xsum:test:0:candidate:1"])
-        run2 = build_run(self.tmp / "b" if (self.tmp / "b").mkdir() is None else self.tmp,
+        second_run = self.tmp / "b"
+        second_run.mkdir()
+        run2 = build_run(second_run,
                          texts={(0, 0): "same", (0, 1): "same", (1, 0): "same", (1, 1): "q"})
         items2 = load_judge_items(run2, [0, 1], decode=str)
         keys = [i["dedupe_key"] for i in items2]
-        self.assertEqual(keys[0], keys[1])
-        self.assertNotEqual(keys[0], keys[2])
-        expected = hashlib.sha256("xsum\n0\nsame".encode("utf-8")).hexdigest()
+        self.assertEqual(keys[0], keys[1])     # same text, same input
+        self.assertNotEqual(keys[0], keys[2])  # same text, other input
         self.assertEqual(len(keys[0]), 64)
-        self.assertIsInstance(expected, str)
 
     def test_input_id_filter_excludes_other_inputs(self):
         run = build_run(self.tmp)

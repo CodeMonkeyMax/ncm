@@ -251,13 +251,55 @@ def _second_decision(record: dict | None) -> str | None:
     return record.get("decision")
 
 
+ADJUSTED_ERROR_FORMULA = (
+    "per task and judge J: n = reviewed queued items (confident disagreements) with an owner "
+    "verdict of correct or error; n_against = those where the owner's verdict (correct = pass, "
+    "error = fail) differs from J's decision; estimate = (n_against / n) x the task's reweighted "
+    "audit disagreement rate (reweighted_disagreement.per_task[task].weighted_rate). It estimates "
+    "the share of J's confident verdicts that are wrong where the judges disagree; errors on "
+    "which both judges agree are not counted, so it is a lower bound. 'not available' when n = 0, "
+    "the rate is absent, or the audit second-judge records are absent.")
+
+
+def adjusted_confident_error(rows: list[dict], disagreement_by_task: dict | None) -> dict:
+    """{task: {judge: {n, n_against, adjusted_confident_error, ...} or not available}}."""
+    result: dict[str, Any] = {"formula": ADJUSTED_ERROR_FORMULA, "tasks": {}}
+    for task in TASKS:
+        decided = [r for r in rows if r["task"] == task and r["verdict"] in ("correct", "error")]
+        rate = ((disagreement_by_task or {}).get(task) or {}).get("weighted_rate")
+        per_judge = {}
+        for judge, field in (("jev", "jev_decision"), ("second", "second_decision")):
+            n = len(decided)
+            against = sum(1 for r in decided
+                          if r[field] != ("pass" if r["verdict"] == "correct" else "fail"))
+            if disagreement_by_task is None:
+                per_judge[judge] = dict(NOT_AVAILABLE, reason="audit second-judge records absent",
+                                        n=n)
+            elif n == 0:
+                per_judge[judge] = dict(NOT_AVAILABLE, reason="no reviewed confident disagreements",
+                                        n=0)
+            elif rate is None:
+                per_judge[judge] = dict(NOT_AVAILABLE, reason="no reweighted disagreement rate",
+                                        n=n, n_against=against)
+            else:
+                per_judge[judge] = {
+                    "n": n, "n_against": against, "owner_against_share": against / n,
+                    "reweighted_disagreement_rate": rate,
+                    "adjusted_confident_error": against / n * rate,
+                    "note": f"based on n={n} reviewed items",
+                }
+        result["tasks"][task] = per_judge
+    return result
+
+
 def review_outcomes(queue: list[str] | None, verdicts: list[dict] | None,
                     sample: list[dict] | None, jev_by_id: dict, second_by_id: dict | None,
-                    high: float, low: float) -> dict:
+                    high: float, low: float, disagreement_by_task: dict | None = None) -> dict:
     """Owner verdicts joined with which judge each agreed with (computed here, never shown
     to the reviewer). The last verdict per item wins. Notes are not copied."""
     if queue is None or verdicts is None:
-        return dict(NOT_AVAILABLE, reason="queue or review verdicts file absent")
+        return dict(NOT_AVAILABLE, reason="queue or review verdicts file absent",
+                    adjusted_confident_error=dict(NOT_AVAILABLE, formula=ADJUSTED_ERROR_FORMULA))
     latest = {v["item_id"]: v for v in verdicts}
     have_second = second_by_id is not None
     rows, counts, verdict_counts = [], Counter(jev=0, second=0, neither=0), Counter()
@@ -288,6 +330,8 @@ def review_outcomes(queue: list[str] | None, verdicts: list[dict] | None,
         "sample_size_note": (f"owner-reviewed outcomes rest on a small sample ({reviewed} "
                              "reviewed items); read them as indicative, not as a rate estimate"),
     }
+    result["adjusted_confident_error"] = adjusted_confident_error(
+        rows, disagreement_by_task if have_second else None)
     if not have_second:
         result["disagreements_left_out_by_cap"] = dict(
             NOT_AVAILABLE, reason="audit second-judge records absent")
@@ -316,19 +360,28 @@ def _read_jsonl(path: Path) -> list[dict]:
             if line.strip()]
 
 
-def spend_summary(paths: list[Path]) -> dict:
+PROBE_STAGES = ("p14-jev-probe-v1", "p14-second-probe-v1")
+
+
+def spend_summary(paths: list[Path], optional_paths: list[Path] = ()) -> dict:
     """Spend from each stage's cache.jsonl (judge_cache format): every line is one paid
     attempt, retried errors included, as in judge_cache.spent_from_cache. Per stage (cache
-    directory name) and per judge: requests (lines that called the API, so reused-from
-    and skipped records are excluded), tokens, USD, latency mean and p95 where present."""
+    directory name, plus ":split" for cache-split.jsonl) and per judge: requests (lines that
+    called the API, so reused-from and skipped records are excluded), tokens, USD, latency
+    mean and p95 where present. optional_paths (probe stages, split caches) are included
+    when present and never listed as not available. Probe stages and split caches carry
+    probe: true; their spend is real and counts in per_judge."""
     stages: dict[str, dict] = {}
     per_judge: dict[str, dict] = {}
     unavailable = []
-    for path in map(Path, paths):
+    present_optional = [Path(p) for p in optional_paths if Path(p).is_file()]
+    for path in [*map(Path, paths), *present_optional]:
         if not path.is_file():
             unavailable.append(str(path))
             continue
-        stage = path.parent.name
+        stage = path.parent.name + (":split" if path.name == "cache-split.jsonl" else "")
+        if stage in stages:
+            continue
         records = _read_jsonl(path)
         judge = next((r["judge"] for r in records if r.get("judge")),
                      "jev" if "jev" in stage else "second")
@@ -344,6 +397,7 @@ def spend_summary(paths: list[Path]) -> dict:
             "cost_usd": sum(r.get("cost_usd") or 0.0 for r in records),
             "latency_mean_s": sum(latencies) / len(latencies) if latencies else None,
             "latency_p95_s": _p95(latencies) if latencies else None,
+            "probe": path.parent.name in PROBE_STAGES or path.name == "cache-split.jsonl",
         }
         stages[stage] = entry
         total = per_judge.setdefault(judge, {"requests": 0, "input_tokens": 0,
@@ -404,8 +458,10 @@ def analyze(*, pools: dict[str, dict[int, list[str]]], jev_records: list[dict],
     else:
         result["reweighted_disagreement"] = dict(NOT_AVAILABLE,
                                                  reason="audit sample or audit second-judge records absent")
+    rw = result["reweighted_disagreement"]
     result["review_outcomes"] = review_outcomes(
-        queue, verdicts, sample, jev_by_id, audit_by_id, high, low)
+        queue, verdicts, sample, jev_by_id, audit_by_id, high, low,
+        disagreement_by_task=rw.get("per_task") if "per_task" in rw else None)
     return result
 
 
@@ -556,10 +612,14 @@ def main(argv=None, root: Path = ROOT) -> int:
         "second_judge_false_pass": calibration.get("second_judge_false_pass"),
     }
     # Spend comes from each stage's cache (one line per paid attempt), next to its records file.
-    analysis["spend"] = spend_summary([
-        Path(p).with_name("cache.jsonl") for p in (
-            args.jev_calibration_records, args.second_calibration_records, args.jev_records,
-            args.second_uncertain, args.second_audit)])
+    stage_records = (args.jev_calibration_records, args.second_calibration_records,
+                     args.jev_records, args.second_uncertain, args.second_audit)
+    probe_dirs = [root / "runs" / name for name in PROBE_STAGES]
+    analysis["spend"] = spend_summary(
+        [Path(p).with_name("cache.jsonl") for p in stage_records],
+        optional_paths=[d / "cache.jsonl" for d in probe_dirs]
+        + [d / "cache-split.jsonl" for d in probe_dirs]
+        + [Path(p).with_name("cache-split.jsonl") for p in stage_records])
     out.mkdir(parents=True, exist_ok=True)
     write_json(out / "semantic-analysis.json", analysis)
     print(f"wrote {out / 'semantic-analysis.json'}")

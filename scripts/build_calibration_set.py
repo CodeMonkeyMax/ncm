@@ -12,6 +12,7 @@ import hashlib
 import json
 import random
 import re
+import sys
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -307,16 +308,30 @@ def write_json(path: Path, value: object) -> None:
     temporary.replace(path)
 
 
-def main() -> None:
+def resolve_out(value: str, root: Path = ROOT) -> Path | None:
+    """Resolve against the repo root; accept only <root>/runs/p14-*/... (same rule as judge_jev)."""
+    path = Path(value)
+    resolved = (path if path.is_absolute() else root / path).resolve()
+    try:
+        parts = resolved.relative_to((root / "runs").resolve()).parts
+    except ValueError:
+        return None
+    return resolved if parts and parts[0].startswith("p14-") else None
+
+
+def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", type=int, required=True)
-    parser.add_argument("--out", type=Path, required=True)
-    args = parser.parse_args()
+    parser.add_argument("--out", required=True, help="output dir, must start with runs/p14-")
+    args = parser.parse_args(argv)
+    out = resolve_out(args.out)
+    if out is None:
+        print(f"refusing --out {args.out}: must resolve to <repo>/runs/p14-<name>[/...]", file=sys.stderr)
+        return 2
 
     from semantic_inputs import gpt2_decoder
 
     decode = gpt2_decoder()
-    out = args.out if args.out.is_absolute() else ROOT / args.out
     out.mkdir(parents=True, exist_ok=True)
     all_cases: list[dict[str, Any]] = []
     manifest: dict[str, Any] = {"seed": args.seed, "source_hashes": {}, "counts": {}, "skipped": {}}
@@ -345,7 +360,8 @@ def main() -> None:
     temporary.replace(cases_path)
     write_json(out / "manifest.json", manifest)
     print(json.dumps(manifest["counts"], indent=2))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
