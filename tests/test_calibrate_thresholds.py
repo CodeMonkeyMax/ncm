@@ -61,8 +61,8 @@ class ChooseTests(unittest.TestCase):
         # high=0.6 has 1/60 = 1.67% false pass (<= 2%) -> qualifies; 0.7+ have 0%
         self.assertLessEqual(row(table, "xsum", 0.6, 0.1)["false_pass_rate"], MAX_FALSE_PASS)
         high, low = choose_thresholds(table)
-        # tv=0.75: pass needs high<=0.7. Least uncertain share is high in (0.6, 0.7).
-        self.assertIn(high, (0.6, 0.7))
+        # At high=0.6 nothing is uncertain for any low; ties go to the lowest low.
+        self.assertEqual((high, low), (0.6, 0.1))
         best = min(r["uncertain_share"] for r in table)
         self.assertAlmostEqual(row(table, "xsum", high, low)["uncertain_share"], best)
 
@@ -84,6 +84,14 @@ class ChooseTests(unittest.TestCase):
         cases += wm
         recs += [rec(c, 0.99, 0.0) for c in wm]
         self.assertIsNone(choose_thresholds(threshold_table(cases, recs)))
+
+    def test_task_with_no_cases_blocks_qualification(self):
+        cases, recs = synthetic(tasks=("xsum",))  # wmt14 absent entirely
+        table = threshold_table(cases, recs)
+        r = row(table, "wmt14", 0.7, 0.3)
+        self.assertEqual((r["n_known_wrong"], r["n_scored"]), (0, 0))
+        self.assertIsNone(r["false_pass_rate"])
+        self.assertIsNone(choose_thresholds(table))
 
     def test_task_without_known_wrong_does_not_qualify(self):
         cases, recs = synthetic(tasks=("xsum",))
@@ -165,8 +173,8 @@ class CliTests(unittest.TestCase):
         for i, r in enumerate(recs):
             r["judge_model_resolved"] = models[i % len(models)]
         write_jsonl(self.root / "runs/p14-calibration-set-v1/cases.jsonl", cases)
-        write_jsonl(self.root / "runs/p14-calibration-jev-v1/records.jsonl", recs)
-        write_jsonl(self.root / "runs/p14-calibration-second-v1/records.jsonl",
+        write_jsonl(self.root / "runs/p14-jev-calibration-v1/records.jsonl", recs)
+        write_jsonl(self.root / "runs/p14-second-calibration-v1/records.jsonl",
                     [{"item_id": c["item_id"], "decision": "fail", "error": None} for c in cases])
         return cases
 
@@ -216,9 +224,42 @@ class CliTests(unittest.TestCase):
         cal = json.loads((self.root / "runs/p14-calibration-v1/calibration.json").read_text(encoding="utf-8"))
         self.assertIsNone(cal["chosen"])
 
+    def test_refused_freeze_writes_nothing(self):
+        self.stage()
+        self.assertEqual(self.run_cli()[0], 0)
+        cal = self.root / "runs/p14-calibration-v1/calibration.json"
+        before = cal.read_text(encoding="utf-8")
+        cal.write_text(before + " ", encoding="utf-8")  # sentinel: must survive a refused rerun
+        marked = cal.read_text(encoding="utf-8")
+        self.assertEqual(self.run_cli()[0], 3)
+        self.assertEqual(cal.read_text(encoding="utf-8"), marked)
+
+    def test_models_only_from_scored_case_records(self):
+        cases = self.stage()
+        path = self.root / "runs/p14-jev-calibration-v1/records.jsonl"
+        extra = [rec(cases[0], 0.5, 0.5, judge_model_resolved="jev-stray") | {"item_id": "not-a-case"},
+                 rec(cases[1], 0.5, 0.5, judge_model_resolved="jev-err", error="boom"),
+                 rec(cases[2], None, None, judge_model_resolved="jev-skip", skip_reason="x")]
+        with path.open("a", encoding="utf-8") as f:
+            for r in extra:
+                f.write(json.dumps(r) + "\n")
+        self.assertEqual(self.run_cli()[0], 0)
+        p = json.loads(self.protocol.read_text(encoding="utf-8"))
+        self.assertEqual(p["jev_model_resolved"], [JEV_MODEL])
+
+    def test_seed_fallback_warns(self):
+        self.stage()
+        _, msg = self.run_cli()
+        self.assertIn("using default 20261202", msg)
+        (self.root / "runs/p14-calibration-set-v1/manifest.json").write_text('{"seed": 7}')
+        self.protocol.unlink()
+        _, msg = self.run_cli()
+        self.assertNotIn("using default", msg)
+        self.assertEqual(json.loads(self.protocol.read_text(encoding="utf-8"))["calibration_seed"], 7)
+
     def test_missing_input_fails_clearly(self):
         self.stage()
-        (self.root / "runs/p14-calibration-second-v1/records.jsonl").unlink()
+        (self.root / "runs/p14-second-calibration-v1/records.jsonl").unlink()
         code, msg = self.run_cli()
         self.assertNotEqual(code, 0)
         self.assertIn("records.jsonl", msg)

@@ -28,8 +28,8 @@ MAX_FALSE_PASS = 0.02
 DEFAULT_SEED = 20261202
 
 DEFAULT_CASES = "runs/p14-calibration-set-v1/cases.jsonl"
-DEFAULT_JEV = "runs/p14-calibration-jev-v1/records.jsonl"
-DEFAULT_SECOND = "runs/p14-calibration-second-v1/records.jsonl"
+DEFAULT_JEV = "runs/p14-jev-calibration-v1/records.jsonl"
+DEFAULT_SECOND = "runs/p14-second-calibration-v1/records.jsonl"
 DEFAULT_OUT = "runs/p14-calibration-v1"
 DEFAULT_PROTOCOL = "configs/phase1/semantic-protocol.json"
 
@@ -51,8 +51,7 @@ def threshold_table(cases: list[dict], jev_records: list[dict]) -> list[dict]:
     """One row per (task, high, low). Errored, skipped and missing records are excluded
     from every rate and counted in n_errored / n_missing."""
     by_id = _index(jev_records)
-    tasks = [t for t in TASKS if any(c["task"] == t for c in cases)]
-    tasks += sorted({c["task"] for c in cases} - set(tasks))
+    tasks = list(TASKS) + sorted({c["task"] for c in cases} - set(TASKS))
     table = []
     for task in tasks:
         task_cases = [c for c in cases if c["task"] == task]
@@ -208,12 +207,21 @@ def main(argv=None, root: Path = ROOT) -> int:
     manifest = cases_path.with_name("manifest.json")
     if manifest.is_file():
         seed = json.loads(manifest.read_text(encoding="utf-8")).get("seed", seed)
+    if seed == DEFAULT_SEED and not (manifest.is_file() and "seed" in json.loads(
+            manifest.read_text(encoding="utf-8"))):
+        print(f"WARNING: no seed in {manifest}; using default {DEFAULT_SEED}", file=sys.stderr)
     cases_sha = hashlib.sha256(cases_path.read_bytes()).hexdigest()
+    case_ids = {c["item_id"] for c in cases}
     models = sorted({r["judge_model_resolved"] for r in jev_records
-                     if r.get("judge_model_resolved") and not r.get("error")})
+                     if r["item_id"] in case_ids and r.get("judge_model_resolved")
+                     and not _errored(r)})
     if len(models) > 1:
         print(f"WARNING: Jev records disagree on resolved model: {models}", file=sys.stderr)
 
+    if chosen is not None and proto.exists():
+        print(f"error: {proto} already exists; pass --new-version to write a v2 file "
+              f"(nothing written)", file=sys.stderr)
+        return 3
     out_dir.mkdir(parents=True, exist_ok=True)
     write_json(out_dir / "calibration.json", {
         "grid_high": list(GRID_HIGH), "grid_low": list(GRID_LOW), "max_false_pass": MAX_FALSE_PASS,
@@ -225,10 +233,6 @@ def main(argv=None, root: Path = ROOT) -> int:
         print(f"no (high, low) pair keeps every task's false-pass rate <= {MAX_FALSE_PASS}; "
               f"no protocol written (see {out_dir / 'calibration.json'})", file=sys.stderr)
         return 1
-    if proto.exists():
-        print(f"error: {proto} already exists; pass --new-version to write a v2 file",
-              file=sys.stderr)
-        return 3
     high, low = chosen
     chosen_rows = [r for r in table if (r["high"], r["low"]) == chosen]
     proto.parent.mkdir(parents=True, exist_ok=True)
