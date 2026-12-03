@@ -3,7 +3,7 @@
 **Status:** P1.1-P1.4 are complete for the initial held-out sweep on the RTX 3080. P1.6 (Sudoku medium and hard) is complete. The semantic evaluation (P1.4a) is complete for WMT14:
 - the pilot (inputs 0-24, both tasks) is reported in the appendix;
 - the full WMT14 stage (inputs 0-199) is reported in [its own section](#semantic-evaluation-wmt14-full-stage-p14a-stage-4-inputs-0-199);
-- XSum semantic scoring is paused; a test against human factuality labels is approved.
+- XSum semantic scoring stays out: the judges failed the pre-registered test against human labels ([P1.4b](#xsum-judges-versus-human-labels-p14b)).
 
 No Phase 2 selector was run.
 
@@ -232,6 +232,73 @@ The owner approved a $15 cap for stage 4. The analysis file lists the uncertain 
 ### Decision
 
 WMT14 judging at full scale agrees with the pilot. Calibrated false passes are near zero, the audited disagreement rate is small, and semantic pass-within-K grows with K. For a Phase 2 selector on WMT14, the realistic target is between the Jev-scored and judge-resolved curves: about 0.39 to 0.61 of pools at K=64, against about 0.04 to 0.14 for a single sample. A large uncertain share remains, so a selector that relies on Jev alone will miss many acceptable candidates.
+
+## XSum judges versus human labels (P1.4b)
+
+**Status:** Complete, 2026-12-03. Pre-registered in the [P1.4b design](../superpowers/specs/2026-12-03-xsum-human-labels-design.md) (commit `1cbd1ca`) before any judge call. Outputs: `runs/p14-xsum-human-v1/` (`analysis.json`, `posthoc-no-reference.json`).
+
+**Data.** Maynez et al. (2020) hallucination annotations: 492 XSum test articles (8 in inputs 0-199 excluded) × 5 summaries (Gold and 4 systems) = 2,460 summaries, 3 crowd workers each. A summary is **faithful** if a majority of workers marked no hallucinated span: 251 faithful (10.2%), 2,209 hallucinated. The judges saw the 512-token article prefix the NCM model reads, with the frozen protocol unchanged.
+
+### Result: XSum stays out of semantic scoring
+
+Jev `material_error` at the frozen thresholds, against the majority human label:
+
+| Measure | Result (95% CI) | Pre-registered limit | Met |
+|---|---:|---:|---|
+| False-pass rate (hallucinated called clean) | 4.3% (3.6-5.3) | <= 2% | No |
+| False-fail rate (faithful called error) | 51.4% (45.2-57.5) | <= 20% | No |
+
+Other measures: uncertain share 12.8%, kappa 0.26 on confident decisions, AUC 0.78. The unanimous-label rule gives the same picture (false-pass 4.7%, false-fail 47.3%). The full pass decision, which adds `task_valid`, is similar (false-pass 4.0%, false-fail 55.4%).
+
+### Where the errors come from
+
+Jev `material_error` by system, majority label:
+
+| System | Faithful n | False-fail | Hallucinated n | False-pass |
+|---|---:|---:|---:|---:|
+| Gold | 67 | 4.5% | 425 | 21.9% |
+| BERTS2S | 60 | 45.0% | 432 | 0.5% |
+| PtGen | 52 | 84.6% | 440 | 0.0% |
+| TConvS2S | 34 | 73.5% | 458 | 0.2% |
+| TranS2S | 38 | 78.9% | 454 | 0.0% |
+
+The judge accepts Gold summaries regardless of the human label, and rejects system summaries regardless of the human label.
+
+**Post-hoc check: the reference causes the false passes (not pre-registered).** A Gold candidate is identical to `reference`. Rerunning Jev with `reference` left blank:
+- overall false-pass falls from 4.3% to **0.9%**;
+- Gold false-pass falls from 21.9% to 3.5%;
+- Gold false-fail rises from 4.5% to 14.9%;
+- overall false-fail is unchanged at **52.2%**.
+
+So most false passes come from the judge trusting text that matches the reference. A reference-free question would likely meet the 2% false-pass gate, but this is one post-hoc run and is not evidence for a protocol change by itself.
+
+**The false fails are not caused by the reference.** Both judges fail most system summaries that humans call faithful, with or without a reference:
+- In the second-judge sample (28 per system and label, faithful summaries oversampled), the second judge's false-fail rate is 14% on Gold and **71-93%** on the four systems.
+- Its overall false-fail is 72.1% and false-pass is 7.1%, so it is no better than Jev.
+
+Two independent judges agree with each other here and disagree with the annotators. Two explanations remain open:
+1. **Truncation.** The annotators read the whole article; the judges read 512 tokens. A fact later in the article makes a summary faithful to humans but unsupported for the judge.
+2. **Lenient annotation.** The crowd workers may have missed unsupported content in fluent system summaries.
+
+A run on the full articles would separate these. It needs the full XSum test split (`EdinburghNLP/xsum`, 16.7 MB), which is not on disk and needs owner approval to download.
+
+**Casing check.** Lowercased Gold, as annotated, is judged slightly more leniently than the cased original (mean `p_material_error` +0.028 when cased; 49 of 492 three-way decisions change). All systems were judged in lowercase, so this does not affect comparisons between systems.
+
+### Spend
+
+| Run | Judge | Items | Cost (USD) |
+|---|---|---:|---:|
+| All summaries | Jev | 2,460 | 0.11 |
+| Cased Gold check | Jev | 492 | 0.02 |
+| Blank-reference check (post hoc) | Jev | 2,460 | 0.11 |
+| Stratified sample | second | 280 | 1.84 |
+| **Total** | | | **2.08**, under the $5 cap |
+
+Project API spend to date: $14.88 + $2.08 = **$16.96**.
+
+### Decision
+
+Under the pre-registered rule, XSum stays out of semantic scoring, and the Phase 1 XSum semantic curves remain uninterpretable. For Phase 2, an XSum selector cannot be scored with these judges. A reference-free judge question fixes the false passes in this data but not the false fails. Whether the false fails are judge error or truncation is the open question the full-article run would answer.
 
 ## Semantic appendix: P1.4a pilot (inputs 0-24)
 

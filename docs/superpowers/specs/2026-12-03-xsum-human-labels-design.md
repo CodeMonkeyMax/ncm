@@ -1,6 +1,6 @@
 # P1.4b: XSum Judges Versus Human Faithfulness Labels — Design
 
-**Status:** Approved by the owner 2026-12-03 ($5 API cap). Written and committed before any judge call on these items.
+**Status:** Approved by the owner 2026-12-03 ($5 API cap). Written and committed before any judge call on these items. Run 2026-12-03; both conditions failed. Results: [Phase 1 report](../../results/phase1-report.md#xsum-judges-versus-human-labels-p14b).
 
 ## 1. Question
 

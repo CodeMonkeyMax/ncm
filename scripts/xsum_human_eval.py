@@ -323,6 +323,8 @@ def _items_for(out: Path, which: str) -> list[dict]:
         return items
     if which == "cased-gold":
         return _read_jsonl(out / "items-cased-gold.jsonl")
+    if which == "no-reference":  # post-hoc check (not pre-registered): is the judge anchored on `reference`?
+        return [dict(i, item_id=i["item_id"] + ":noref", reference="") for i in items]
     ids = {r["item_id"] for r in _read_jsonl(out / "second-sample.jsonl")}
     return [i for i in items if i["item_id"] in ids]
 
@@ -407,7 +409,7 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("command", choices=("build", "jev", "sample", "second", "analyze"))
     p.add_argument("--out", default=str(DEFAULT_OUT))
-    p.add_argument("--which", choices=("all", "cased-gold"), default="all", help="jev: item set")
+    p.add_argument("--which", choices=("all", "cased-gold", "no-reference"), default="all", help="jev: item set")
     p.add_argument("--cap-usd", type=float, default=None)
     p.add_argument("--dry-run", action="store_true")
     args = p.parse_args(argv)
