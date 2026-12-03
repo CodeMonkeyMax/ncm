@@ -88,6 +88,31 @@ Each step follows the Phase 0/1 procedure already used for easy, with the same s
 
 Fifty puzzles is a small sample (one puzzle is 2 points). The margin stops noise from picking the configuration.
 
+## 5b. Calibration result and freeze (2026-12-03, before any held-out sampling)
+
+Dev puzzles 1000-1049, seed 20261112, K=4, `top_k=0`, `top_p=0.95`. Scored with `scripts/metrics.py`.
+
+| Run | Errors | Rank-0 exact | Oracle@4 | All candidates exact | Clues kept | Mean unique / puzzle |
+|---|---:|---:|---:|---:|---:|---:|
+| greedy (K=1) | 0 | 47/50 (G = 94%) | — | 94.0% | 100% | 1.00 |
+| T=1.0 | 0 | 45/50 | 48/50 | 87.5% | 98.5% | 1.40 |
+| T=1.5 | 0 | 45/50 | 49/50 | 86.5% | 99.5% | 1.48 |
+| **T=2.1 (default)** | 0 | 43/50 | 47/50 | 80.5% | 98.5% | 1.70 |
+| T=2.5 | 0 | 37/50 | 48/50 | 72.0% | 91.0% | 2.08 |
+
+**Rule outcome.** The floor is G − 10 = 84% (42/50).
+- T=2.1 meets the floor (43/50) and has 0 errors.
+- No configuration reaches Oracle@4 ≥ 50 (default 47 + 3).
+- T=2.5 also fails the floor.
+
+**Frozen:** `temperature=2.1, top_k=0, top_p=0.95`, the same as easy.
+
+**Repeat:** `p16-sudoku-hard-t2p1-repeat-v1` reproduced all 200 candidate texts, seeds and error fields exactly.
+
+**Notes:**
+- Dev greedy (94%) is higher than test greedy (84.5%), so the dev puzzles are easier than the test puzzles.
+- T=1.5 did best on the dev set (49/50) but did not clear the pre-set margin. It is not tested on held-out data.
+
 ## 6. Out of scope
 
 Phase 2 selectors, more replicates, K=256 and LM1B size comparisons. LM1B (small/medium/large) is the natural Phase 4 test of "inference compute versus model size" but needs a quality measure. It gets its own proposal.
