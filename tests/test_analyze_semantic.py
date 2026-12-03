@@ -161,8 +161,22 @@ class DecisionTests(unittest.TestCase):
             jrec("wmt14", 0, 3, "error", p_equivalent=0.99),
             jrec("wmt14", 0, 4, "skip", p_equivalent=0.99),
         ])
-        got = reference_equivalent_decisions(ids, records, HIGH)
+        got = reference_equivalent_decisions(ids, records, HIGH, LOW)
         self.assertEqual(got, ["pass", "not_pass", "not_pass", "not_pass", "not_pass"])
+
+    def test_reference_equivalent_requires_no_material_error(self):
+        # Covering the reference is not enough: a candidate that adds an unsupported
+        # claim (the borrowed_sentence pattern) must not count as equivalent.
+        ids = [item_id("xsum", 0, r) for r in range(4)]
+        records = by_id([
+            jrec("xsum", 0, 0, "fail", p_equivalent=0.99),                   # error 0.95
+            jrec("xsum", 0, 1, "pass", p_equivalent=0.99, p_material_error=LOW),  # boundary
+            jrec("xsum", 0, 2, "pass", p_equivalent=0.99,
+                 p_material_error=LOW + 0.01),
+            jrec("xsum", 0, 3, "pass", p_equivalent=0.99, p_material_error=None),
+        ])
+        got = reference_equivalent_decisions(ids, records, HIGH, LOW)
+        self.assertEqual(got, ["not_pass", "pass", "not_pass", "not_pass"])
 
 
 class OracleAndBootstrapTests(unittest.TestCase):

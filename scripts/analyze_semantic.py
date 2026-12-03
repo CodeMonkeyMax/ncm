@@ -7,7 +7,8 @@ Per task and K in (1, 4, 16, 64) it reports, with input-level bootstrap 95% inte
 - jev_scored: any of the first k candidates has a Jev decision of "pass" (Jev-scored)
 - judge_resolved: Jev, with uncertain or errored items replaced by a confident second-judge
   decision from the uncertain stage (judge-resolved). Confident Jev verdicts are never changed.
-- reference_equivalent: any of the first k has p_equivalent >= high
+- reference_equivalent: any of the first k covers the reference without unsupported claims
+  (p_equivalent >= high and p_material_error <= low)
 
 Uncertain, errored, skipped and missing items never count as passes. Local only: no network
 calls, no held-out text is read or written (item ids, probabilities and decisions only).
@@ -27,7 +28,7 @@ from analyze_phase1 import _per_candidate_metrics, bootstrap_mean_interval, writ
 from audit_sample import build_review_queue, read_records, reweighted_disagreement
 from calibrate_thresholds import GRID_HIGH, GRID_LOW
 from judge_jev import PILOT_INPUT_IDS, PILOT_RUNS, ROOT, resolve_out
-from semantic_protocol import decide_jev, load_frozen_protocol
+from semantic_protocol import check_thresholds, decide_jev, load_frozen_protocol
 
 K_VALUES = (1, 4, 16, 64)
 LEXICAL_KEY = {"xsum": "rougeL", "wmt14": "sentence_chrf"}
@@ -111,13 +112,24 @@ def judge_resolved_decisions(ids: list[str], jev_by_id: dict, second_by_id: dict
     return out
 
 
-def reference_equivalent_decisions(ids: list[str], jev_by_id: dict, high: float) -> list[str]:
+def reference_equivalent_decisions(ids: list[str], jev_by_id: dict, high: float,
+                                   low: float) -> list[str]:
+    """Covers the reference AND adds no unsupported claim.
+
+    The equivalence question only asks whether the candidate keeps the reference's
+    meaning, so a candidate that contains the reference plus an invented claim can
+    score high on it. Additions are judged against the source by the material-error
+    question, so both must hold: p_equivalent >= high and p_material_error <= low.
+    """
+    check_thresholds(high, low)
     out = []
     for item_id in ids:
         record = jev_by_id.get(item_id)
         usable = (record is not None and not record.get("skip_reason")
-                  and record.get("error") is None and record.get("p_equivalent") is not None)
-        out.append("pass" if usable and record["p_equivalent"] >= high else "not_pass")
+                  and record.get("error") is None and record.get("p_equivalent") is not None
+                  and record.get("p_material_error") is not None)
+        ok = usable and record["p_equivalent"] >= high and record["p_material_error"] <= low
+        out.append("pass" if ok else "not_pass")
     return out
 
 
@@ -182,7 +194,7 @@ def curves(task: str, pools: dict[int, list[str]], jev_by_id: dict, second_by_id
     jev = {i: jev_decisions(pools[i], jev_by_id, high, low) for i in inputs}
     resolved = {i: judge_resolved_decisions(pools[i], jev_by_id, second_by_id, high, low)
                 for i in inputs}
-    equivalent = {i: reference_equivalent_decisions(pools[i], jev_by_id, high) for i in inputs}
+    equivalent = {i: reference_equivalent_decisions(pools[i], jev_by_id, high, low) for i in inputs}
     result: dict[str, dict] = {}
     for k in ks:
         series: dict[str, dict[int, float]] = {}
@@ -432,7 +444,9 @@ def analyze(*, pools: dict[str, dict[int, list[str]]], jev_records: list[dict],
             "judge_resolved": "Jev decision, replaced by a confident (pass or fail) second-judge "
                               "decision from the uncertain stage only where Jev is uncertain or "
                               "errored; confident Jev verdicts and audit records never override",
-            "reference_equivalent": "p_equivalent >= high; null, error or skip is not-pass",
+            "reference_equivalent": "covers the reference without unsupported claims: "
+                                    "p_equivalent >= high and p_material_error <= low; "
+                                    "null, error or skip is not-pass",
         },
         "tasks": {},
     }
