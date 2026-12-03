@@ -5,6 +5,7 @@ error (None on success, a string on failure) and cost_usd. A record is a
 success iff error is None. Other fields pass through untouched.
 """
 import json
+import math
 import warnings
 from pathlib import Path
 
@@ -40,14 +41,18 @@ class JudgeCache:
         self._latest = {}
         self._total_cost = 0.0
         self._truncate_to = None  # byte offset of a partial tail line, if any
+        self._needs_newline = False  # valid last record lacks its terminating newline
         if self.path.exists():
             self._load()
 
     def _load(self):
         data = self.path.read_bytes()
         lines = data.split(b"\n")
+        terminated = True
         if lines and lines[-1] == b"":
             lines.pop()
+        else:
+            terminated = False  # the last line has no trailing newline
         offset = 0
         for number, raw in enumerate(lines, start=1):
             line_len = len(raw) + 1
@@ -59,7 +64,7 @@ class JudgeCache:
                         raise ValueError("not an object")
                     key = _key(record)
                 except (ValueError, KeyError, UnicodeDecodeError) as exc:
-                    if is_last:
+                    if is_last and not terminated:
                         warnings.warn(
                             f"{self.path}: ignoring partial last line {number} ({exc})",
                             stacklevel=3,
@@ -69,6 +74,8 @@ class JudgeCache:
                     raise ValueError(f"{self.path}: malformed record at line {number}: {exc}") from exc
                 self._index(record, key)
             offset += line_len
+        if lines and not terminated and self._truncate_to is None:
+            self._needs_newline = True
 
     def _index(self, record, key):
         self._latest[key] = record
@@ -81,6 +88,11 @@ class JudgeCache:
 
     def put(self, record):
         key = _key(record)
+        cost = record.get("cost_usd")
+        if cost is not None and (
+            isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(cost)
+        ):
+            raise ValueError(f"cost_usd must be a finite number or None, got {cost!r}")
         line = json.dumps(record, ensure_ascii=False) + "\n"
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if self._truncate_to is not None:
@@ -88,6 +100,9 @@ class JudgeCache:
             with open(self.path, "r+b") as f:
                 f.truncate(self._truncate_to)
             self._truncate_to = None
+        elif self._needs_newline:
+            line = "\n" + line
+            self._needs_newline = False
         with open(self.path, "a", encoding="utf-8", newline="\n") as f:
             f.write(line)
             f.flush()
@@ -109,15 +124,28 @@ def spent_from_cache(cache: JudgeCache) -> float:
     return cache.total_cost
 
 
+def _check_amount(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or math.isnan(value) or value < 0:
+        raise ValueError(f"amount must be a non-negative number, got {value!r}")
+
+
 class SpendMeter:
+    """Tracks spend against an owner-approved cap.
+
+    Callers must pass a worst-case estimate to can_afford before each call and
+    add the actual cost afterwards; the meter cannot stop a call it was not asked about.
+    """
+
     def __init__(self, cap_usd: float, spent_usd: float = 0.0):
         self.cap_usd = cap_usd
         self.spent_usd = spent_usd
 
     def can_afford(self, estimate_usd: float) -> bool:
+        _check_amount(estimate_usd)
         return self.spent_usd + estimate_usd <= self.cap_usd + _EPSILON
 
     def add(self, actual_usd: float) -> None:
+        _check_amount(actual_usd)
         self.spent_usd += actual_usd
 
     @property

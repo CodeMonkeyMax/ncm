@@ -95,6 +95,35 @@ class JudgeCacheTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "line 2"):
             JudgeCache(self.path)
 
+    def test_valid_unterminated_last_record_survives_next_put(self):
+        self.path.write_text(json.dumps(rec(decision="pass")), encoding="utf-8")
+        cache = JudgeCache(self.path)
+        cache.put(rec(item="b", decision="fail"))
+        reloaded = JudgeCache(self.path)
+        self.assertEqual(reloaded.get("a", "jev", "h")["decision"], "pass")
+        self.assertEqual(reloaded.get("b", "jev", "h")["decision"], "fail")
+        self.assertEqual(len(self.path.read_text(encoding="utf-8").splitlines()), 2)
+
+    def test_terminated_invalid_last_line_raises(self):
+        self.path.write_text(json.dumps(rec()) + "\n{bad json}\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "line 2"):
+            JudgeCache(self.path)
+
+    def test_unterminated_invalid_last_line_is_fragment(self):
+        self.path.write_text(json.dumps(rec()) + "\n{bad json}", encoding="utf-8")
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            JudgeCache(self.path)
+        self.assertTrue(caught)
+
+    def test_non_numeric_cost_rejected_before_write(self):
+        for bad in ("0.1", True, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                self.cache.put(rec(cost=bad))
+        self.assertFalse(self.path.exists())
+        self.assertEqual(self.cache.errors(), [])
+        self.assertEqual(spent_from_cache(self.cache), 0.0)
+
     def test_missing_file_is_empty(self):
         self.assertIsNone(self.cache.get("a", "jev", "h"))
         self.assertEqual(self.cache.errors(), [])
@@ -126,6 +155,15 @@ class SpendMeterTests(unittest.TestCase):
         self.assertAlmostEqual(meter.remaining, 0.75)
         meter.add(1.0)
         self.assertAlmostEqual(meter.remaining, -0.25)
+
+    def test_meter_rejects_negative_and_nan(self):
+        meter = SpendMeter(1.0)
+        for bad in (-0.01, float("nan")):
+            with self.assertRaises(ValueError):
+                meter.add(bad)
+            with self.assertRaises(ValueError):
+                meter.can_afford(bad)
+        self.assertEqual(meter.remaining, 1.0)
 
     def test_cap_reached_is_runtime_error(self):
         self.assertTrue(issubclass(SpendCapReached, RuntimeError))
