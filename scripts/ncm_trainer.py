@@ -356,6 +356,8 @@ def cmd_train(args) -> int:
                 (loss / accum).backward()
                 tot_loss += loss.item() / accum
                 tot_acc += (logits.argmax(-1) == codes).float().mean().item() / accum
+                if args.duty_sleep > 0:  # power duty cycle (owner's UPS); .item() above already synced
+                    time.sleep(args.duty_sleep)
             torch.nn.utils.clip_grad_norm_(net.parameters(), args.grad_clip)
             opt.step()
             step += 1
@@ -440,6 +442,8 @@ def main(argv=None) -> int:
     pt.add_argument("--log-every", type=int, default=25)
     pt.add_argument("--save-minutes", type=float, default=15)
     pt.add_argument("--max-minutes", type=float, default=120)
+    pt.add_argument("--duty-sleep", type=float, default=0.0,
+                    help="seconds to pause after each micro-batch, to cap average GPU power")
     pe = sub.add_parser("eval-released")
     pe.add_argument("--data", required=True)
     pe.add_argument("--device", default="cuda")
