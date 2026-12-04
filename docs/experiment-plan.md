@@ -171,6 +171,34 @@ Prefer held-out tasks with deterministic validators where possible. If released 
 
 **Gate:** Continue only if evidence suggests a viable path to general-purpose capability, not just benchmark-specific optimization.
 
+### Parked — Byte-level NCM (no BPE tokenizer)
+
+**Status:** Parked by the owner, 2026-12-03. Not authorized. Revisit at Phase 4 or later, once T0/T1 have produced a working trainer and tokenizer-training code.
+
+**Idea.** Replace the BPE symbols under NCM's VQ-VAE with raw bytes. The VQ-VAE then compresses bytes into concept codes, and the generator and selectors are unchanged.
+
+**What makes it compatible:**
+- Nothing in NCM's design depends on BPE.
+- Sudoku already runs on a 12-symbol vocabulary, so our Sudoku results are effectively byte-level.
+- Evaluation (BLEU, chrF, judges, selectors) works on text and carries over unchanged.
+- A 256-way output head replaces 50k-152k-way vocabularies. For WMT that head drives much of the tokenizer training cost.
+
+**Issues to settle first:**
+1. **Length.** Text is about 4× longer in bytes than in BPE tokens. In the released configs the finest concept level has one code per position (Sudoku: 89 codes for 89 tokens; levels sum to 322). Two options:
+   - Keep one code per byte. The generator grows to about 1,400 positions for a WMT sentence, and attention cost grows with the square of that.
+   - Compress at the finest level, for example one code per 4 bytes. The VQ-VAE then does BPE's work, and exact reconstruction gets harder.
+
+   This is the central design choice.
+2. **Reconstruction.** A retrained BPE tokenizer was already 1.10-1.39× worse than the official one (janlu89). A byte tokenizer also needs a guard against invalid UTF-8.
+3. **No reuse.** Tokenizer, generator and decoder all train from scratch. WMT from scratch at the paper's recipe is about 830-1,400 GPU-h, so the experiment must be small by design.
+
+**Outline, if revived:**
+1. **Byte VQ-VAE test** (a few GPU-hours). Measure exact reconstruction and code usage on a small text corpus, at one code per byte and at one per 4 bytes. Stop if reconstruction is not near-exact.
+2. **Matched twins.** Train a byte-level NCM and a BPE NCM of the same small size at equal compute on one small task (TinyStories-scale text or short-sentence translation). Compare quality and pass-within-K sampling headroom, including whether byte-level pools carry more useful diversity for selection.
+3. **Scale up** only if the twins justify it.
+
+Related prior work, cited from memory and not yet checked: ByT5, MegaByte, Byte Latent Transformer (dynamic byte patches).
+
 ## 4. Evaluation protocol
 
 Use separate development and held-out test sets. Begin with approximately 50 examples per task for pipeline validation; expand to hundreds where practical. Use multiple generation seeds and report uncertainty intervals.
