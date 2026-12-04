@@ -84,8 +84,12 @@ def _work(job):
     return make_puzzle(*job)
 
 
-def excluded_grids() -> set[str]:
+def excluded_grids(include_train_sets: bool = False) -> set[str]:
     grids = set()
+    if include_train_sets:  # Phase 2 eval sets must not share grids with any T0/T1 training data
+        for path in sorted(OUT.glob("*/*.jsonl")):
+            for line in open(path, encoding="utf-8"):
+                grids.add(json.loads(line)["solution"])
     # Pinned release artifact (hash-checked), not untrusted input.
     for level in ("easy", "medium", "hard"):
         sols = pickle.load(open(ROOT / ".local/artifacts/datasets/sudoku" / level / "solutions.pickle", "rb"))
@@ -104,6 +108,8 @@ def main() -> int:
     p.add_argument("--dev", type=int, default=500)
     p.add_argument("--seed", type=int, default=20261203)
     p.add_argument("--workers", type=int, default=6)
+    p.add_argument("--exclude-train-sets", action="store_true",
+                   help="also exclude every grid in existing sudoku-train sets (for evaluation sets)")
     a = p.parse_args()
     lo, _, hi = a.clues.partition("-")
     choices = tuple(range(int(lo), int(hi or lo) + 1))
@@ -111,7 +117,7 @@ def main() -> int:
     if out.exists():
         print(f"refusing to overwrite {out}", file=sys.stderr)
         return 2
-    excluded = excluded_grids()
+    excluded = excluded_grids(a.exclude_train_sets)
     need = a.train + a.dev
     rows, seen, rejected = [], set(), Counter()
     started = time.time()
@@ -140,7 +146,8 @@ def main() -> int:
         (out / f"{split}.jsonl").write_bytes(blob)
         hashes[split] = hashlib.sha256(blob).hexdigest()
     manifest = {"name": a.name, "clue_choices": list(choices), "train": len(train), "dev": len(dev),
-                "seed": a.seed, "excluded_grids": len(excluded), "rejected": dict(rejected),
+                "seed": a.seed, "excluded_grids": len(excluded),
+                "excluded_train_sets": a.exclude_train_sets, "rejected": dict(rejected),
                 "clue_histogram_train": dict(sorted(Counter(r["clues"] for r in train).items())),
                 "sha256": hashes, "seconds": round(time.time() - started, 1),
                 "method": "random solved grid; remove clues in random order while unique; exact target"}

@@ -1,6 +1,6 @@
 # Phase 2: Reference-Free Selectors on Saved Pools — Design
 
-**Status:** Proposed, revision 2, 2026-12-03 (evening). Not approved. No selector, GPU job or judge call has been run for Phase 2. This note is the "separate Phase 2 proposal" that the P1 → P2 gate in the [Phase 0/1 plan](../../implementation-phases-0-1.md) requires.
+**Status:** Revision 2, **approved by the owner 2026-12-03** ("Ok, this all sounds good to me"), with the §8 decisions as written: scope, a 5 GPU-hour cap, a $12 API cap, 2015-2019 as the replication set, no second judge as a selector, and the §5 decision rules. When approved, no selector, GPU job or judge call had been run for Phase 2. This note is the "separate Phase 2 proposal" that the P1 → P2 gate in the [Phase 0/1 plan](../../implementation-phases-0-1.md) requires.
 
 **Revision 2 adds the P1.7 and P1.8 evidence** (see the [Phase 1 report](../../results/phase1-report.md)):
 - **Sudoku at 25 clues becomes the main exact task** (§2). It has the largest headroom in the project, with greedy at 43% and best of 64 at 86%. x25's test results are already known, so a new 25-clue test set is drawn (§4).
