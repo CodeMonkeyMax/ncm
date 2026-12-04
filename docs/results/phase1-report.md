@@ -511,6 +511,43 @@ Two follow-ups would each need new approval:
 
 Project API spend to date: $63.97 + $2.59 = **$66.56**.
 
+### Follow-up: redesigned Jev questions (candidate protocol v2)
+
+The owner asked for new questions or decision criteria, with a $15 cap.
+- **Tuning:** FRANK validation only (375 summaries). Design and thresholds were frozen in [spec §11](../superpowers/specs/2026-12-03-cnndm-judge-check-design.md#11-addendum-2026-12-03-jev-question-redesign-frozen-before-test), commit `612e8a3`.
+- **Test:** scored once (875 summaries).
+- **Design:** per-sentence Nouls (fragment, wrong entity, wrong place, unsupported detail, and others) and the v1 question, combined by a small logistic model in code (`scripts/cnndm_jev_v2.py`).
+
+| Test split (875) | AUC | False-fail | False-pass | Uncertain |
+|---|---:|---:|---:|---:|
+| v1, frozen 0.2–0.8 | 0.90 | 1.4%* | 19.6% | 20.3% |
+| **v2, frozen thresholds** | **0.92** | **9.5%** (47/493, CI 7.2–12.4) | **0.3%** (1/382, CI 0.0–1.5) | **50.9%** |
+| v2, forced 0.5 cut (no abstaining) | 0.92 | 5.1% | 27.2% | 0% |
+| v2 on agreed items (481)† | 0.99 | 3.6% | 0.0% | 42.6% |
+| v2 on contested items (394) | 0.78 | 15.4% | 0.7% | 60.9% |
+
+\* v1 on the test split only; its whole-dataset figures are above.
+† Agreed: all three annotators found the summary faithful, or all three flagged the same sentence.
+
+**Reading, as pre-registered:**
+1. **The gate passes:** false-pass ≤ 2% and false-fail ≤ 20%.
+2. **"Confident" fails:** the uncertain share is 50.9% against the 20.8% target. The v2 judge reaches the gate by abstaining on half the summaries.
+
+**Why it plateaus.** On validation, one human annotator against two who agree has false-pass 15% and false-fail 23%.
+- Where the annotators agree, v2 is near-perfect: AUC 0.99, and 1.2% false-fail and 10% false-pass even at a forced cut.
+- Where they disagree, no judge can match the majority label reliably.
+- More question wording is unlikely to help much. Every variant tried on validation landed at a grouped-CV AUC of 0.90–0.92.
+
+**By system:**
+- bart has the most uncertain items (73%) and the only false pass.
+- s2s has 47% false-fail, but only 36 faithful s2s summaries.
+
+**Spend:** $0.59 of the $15 cap. Project total: **$67.15**.
+
+**What it enables (needs owner approval).** CNN/DM could enter semantic scoring as protocol v2 with an explicit three-way outcome: pass, fail, or uncertain.
+- About half the summaries would be uncertain.
+- They would be resolved by the second judge or a person, or reported as a separate share.
+
 ## Semantic appendix: P1.4a pilot (inputs 0-24)
 
 **Status:** Stages 1-3 (calibration, pilot, second judge, owner review) are complete for XSum and WMT14 inputs 0-24, all 64 candidates each (3,200 items). The full 200-input WMT14 run (stage 4) is reported in [its own section](#semantic-evaluation-wmt14-full-stage-p14a-stage-4-inputs-0-199). Sudoku keeps its deterministic checker and is not part of this appendix.

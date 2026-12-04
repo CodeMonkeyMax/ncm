@@ -206,6 +206,11 @@ At the frozen thresholds, the combiner scored 14.6% / 0.6% / 46.7%.
 
 **Spend before test:** $0.26 of the $15 cap.
 
+**Test result (one run, after commit `612e8a3`):** the gate passes, but "confident" fails.
+- False-pass 0.3% (1/382), false-fail 9.5% (47/493), uncertain 50.9%, AUC 0.92.
+- Total spend: $0.59.
+- Details are in the [Phase 1 report](../../results/phase1-report.md#follow-up-redesigned-jev-questions-candidate-protocol-v2).
+
 ## 10. Owner decisions needed
 
 1. Approve this check as scoped, with the §6 decision rule.
