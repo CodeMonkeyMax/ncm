@@ -43,6 +43,12 @@ class AnalysisTests(unittest.TestCase):
         pred = v.cv_predictions(X, y, groups)
         self.assertTrue(all(p is not None and 0 <= p <= 1 for p in pred))
 
+    def test_is_agreed(self):
+        base = {"faithful_unanimous": False}
+        self.assertTrue(v.is_agreed({"faithful_unanimous": True, "sentence_labels": []}))
+        self.assertTrue(v.is_agreed({**base, "sentence_labels": [[["NoE"]] * 3, [["EntE"], ["OutE"], ["CircE"]]]}))
+        self.assertFalse(v.is_agreed({**base, "sentence_labels": [[["EntE"], ["NoE"], ["OutE"]]]}))
+
     def test_code_signals(self):
         it = {"sentence_texts": ["john smith :", "the cat sat ."], "source": "The cat sat. Dogs ran."}
         self.assertEqual(v.code_signals(it, 0)["ends_badly"], 1.0)

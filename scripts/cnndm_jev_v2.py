@@ -687,6 +687,47 @@ def cmd_evaluate(split: str) -> int:
     return 0
 
 
+def is_agreed(it: dict) -> bool:
+    """All three annotators found the summary faithful, or all three flagged one sentence."""
+    return it["faithful_unanimous"] or any(all(l != ["NoE"] for l in s) for s in it["sentence_labels"])
+
+
+def cmd_agreed_posthoc() -> int:
+    """POST HOC (chosen after the test result): refit the frozen features on valid agreed items only,
+    tune thresholds on valid out-of-fold predictions, then apply once to test agreed items.
+    No API calls; reads cached Jev answers. Not a pre-registered result."""
+    m = json.loads(FROZEN_MODEL.read_text(encoding="utf-8"))
+    names, l2 = m["features"], m["l2"]
+    v_items, _, v_feats = item_features(m["variant"], "valid")
+    keep = [k for k, it in enumerate(v_items) if is_agreed(it)]
+    v_items, v_feats = [v_items[k] for k in keep], [v_feats[k] for k in keep]
+    y = [0 if it["faithful_majority"] else 1 for it in v_items]
+    oof_auc, oof = grouped_auc(names, v_feats, y, [it["hash"] for it in v_items], l2)
+    lo, hi = frontier(oof, y)
+    model = fit_logistic([[f[n] for n in names] for f in v_feats], y, l2=l2)
+    t_items, _, t_feats = item_features(m["variant"], "test")
+    sel = [k for k, it in enumerate(t_items) if is_agreed(it)]
+    pred = predict_logistic(model, [[t_feats[k][n] for n in names] for k in sel])
+    rows = [(p, t_items[k]["faithful_majority"]) for p, k in zip(pred, sel)]
+    e = [p for p, ok in rows if not ok]
+    f = [p for p, ok in rows if ok]
+
+    def with_acc(hi_, lo_):
+        r = rates(rows, hi_, lo_)
+        decided = [(p >= hi_, not ok) for p, ok in rows if p >= hi_ or p <= lo_]
+        r["confident_accuracy"] = sum(a == b for a, b in decided) / len(decided) if decided else None
+        return r
+
+    out = {"post_hoc": True, "features": names, "l2": l2,
+           "valid_agreed": {"n": len(v_items), "error": sum(y), "oof_auc": oof_auc, "lo": lo, "hi": hi},
+           "test_agreed": {"n": len(rows), "faithful": len(f), "error": len(e), "auc": auc(e, f),
+                           "retuned": with_acc(hi, lo), "0.3-0.7": with_acc(0.7, 0.3),
+                           "forced_0.5": with_acc(0.5, 0.5)}}
+    (OUT / "agreed-posthoc.json").write_text(json.dumps(out, indent=1), encoding="utf-8")
+    print(json.dumps(out, indent=1))
+    return 0
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -702,7 +743,10 @@ def main(argv=None) -> int:
     a.add_argument("--split", required=True, choices=("valid", "test"))
     e = sub.add_parser("evaluate")
     e.add_argument("--split", required=True, choices=("valid", "test"))
+    sub.add_parser("agreed-posthoc")
     args = p.parse_args(argv)
+    if args.cmd == "agreed-posthoc":
+        return cmd_agreed_posthoc()
     if args.cmd == "evaluate":
         return cmd_evaluate(args.split)
     if args.cmd == "score":

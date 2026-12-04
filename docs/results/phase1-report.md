@@ -551,6 +551,36 @@ The owner asked for new questions or decision criteria, with a $15 cap.
 - Uncertain items would go to a person or be reported as a separate share.
 - The second judge cannot fill this role on CNN/DM: its false-pass on the stratified sample was 37.1%.
 
+#### Two views: agreed summaries and all summaries (post hoc)
+
+The owner asked whether summaries that the annotators dispute should be dropped. **Decision: keep both views.** The all-summaries result stays the gate. The agreed-only result is reported next to it and does not replace it.
+
+**Agreed-only numbers.** Refitted on the 208 agreed validation summaries, using the frozen feature set and regularization. The thresholds were re-tuned on validation out-of-fold predictions only (lo 0.067, hi 0.260; grouped-CV AUC 0.974). Then the refit was applied once to the 481 agreed test summaries (247 faithful, 234 error; AUC 0.99). No API calls: `python scripts/cnndm_jev_v2.py agreed-posthoc`, output `runs/p14-cnndm-jev-v2/agreed-posthoc.json`.
+
+| Agreed test summaries (481) | False-fail | False-pass | Uncertain | Accuracy when decided |
+|---|---:|---:|---:|---:|
+| All 875, frozen v2 (for comparison) | 9.5% | 0.3% | 50.9% | — |
+| Agreed refit, re-tuned thresholds | 4.9% | 0.0% | 35.3% | 96.1% |
+| Agreed refit, 0.3–0.7 | 0.0% | 4.7% | 10.6% | 97.4% |
+| Agreed refit, forced 0.5 | 0.8% | 12.0% | 0% | 93.8% |
+
+**This is post hoc.** The analysis was chosen after the test result was known, so it is not a pre-registered result. The thresholds did not see test data.
+
+**What the agreed view shows.** On clear cases, Jev is strong: about 97% accurate when it decides, with about one summary in ten left uncertain. To get false-pass to 2% even on clear cases, it still abstains on about a third.
+
+**Why it does not replace the gate.**
+- Dropping disputed summaries changes the test, not the judge.
+- NCM's own summaries will have no annotator-agreement label. Disputed-style summaries will still occur: they were 45% of the FRANK test set (394 of 875).
+- On those summaries Jev is weak: AUC 0.78, and at a forced 0.5 cut it passes 54% (80/148) of the ones the majority marked as errors.
+- Agreed-only numbers would therefore overstate how Jev does on real output.
+
+**How the two views are used.**
+- **All summaries:** the gate, because it reflects what NCM's output will contain.
+- **Agreed summaries:** reported beside it, to show how Jev does on clear errors.
+- **Uncertain summaries:** go to a person or are reported as a separate share.
+
+To make "all three annotators agree" the official CNN/DM label rule would need a new protocol version with owner approval. Its validation would be weaker, because the FRANK test set has been seen; fresh labelled data would be needed to confirm it.
+
 ## Semantic appendix: P1.4a pilot (inputs 0-24)
 
 **Status:** Stages 1-3 (calibration, pilot, second judge, owner review) are complete for XSum and WMT14 inputs 0-24, all 64 candidates each (3,200 items). The full 200-input WMT14 run (stage 4) is reported in [its own section](#semantic-evaluation-wmt14-full-stage-p14a-stage-4-inputs-0-199). Sudoku keeps its deterministic checker and is not part of this appendix.
