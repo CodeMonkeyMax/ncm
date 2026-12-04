@@ -1,6 +1,6 @@
 # CNN/DM: Can Our Judges Score It? (Judge Check Against Human Labels) — Design
 
-**Status:** Approved by the owner 2026-12-03 ("Your check is approved"), with all three §10 decisions: the scope and §6 rule, the FRANK download, and an $8 API cap. At approval, nothing had been downloaded or run, and no judge call had been made.
+**Status:** Run 2026-12-03: condition 1 failed (false-pass 19.9%), so CNN/DM stays out. Results: [Phase 1 report](../../results/phase1-report.md#cnndm-judges-versus-human-labels-frank). Approved by the owner 2026-12-03 ("Your check is approved"), with all three §10 decisions: the scope and §6 rule, the FRANK download, and an $8 API cap. At approval, nothing had been downloaded or run, and no judge call had been made.
 
 ## 1. Question
 

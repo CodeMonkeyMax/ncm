@@ -440,6 +440,77 @@ Project API spend to date: $14.88 + $2.21 = **$17.09**.
 
 Under the pre-registered rule, XSum stays out of semantic scoring, and the Phase 1 XSum semantic curves remain uninterpretable. For Phase 2, an XSum selector cannot be scored with these judges. A reference-free judge question fixes the false passes in this data but not the false fails. The full-article run rules out truncation as the cause of the false fails; they come from judge strictness or annotator leniency.
 
+## CNN/DM judges versus human labels (FRANK)
+
+**Status:** Complete, 2026-12-03. Pre-registration: `docs/superpowers/specs/2026-12-03-cnndm-judge-check-design.md`. Approved $8 cap; spent **$2.59**. Same frozen judges and thresholds (0.8, 0.2), with summarization wording. Analysis: `runs/p14-cnndm-human-v1/analysis.json`.
+
+**Data:**
+- 1,250 CNN/DM system summaries over 250 articles, from FRANK (MIT). Five systems: bart, bert_sum, bus, pgn, s2s. Three annotators label each sentence.
+- **Label:** a summary is faithful unless a sentence has a majority error. By that rule, 698 are faithful and 552 contain an error.
+- **Source:** the judge sees the full article, as the annotators did.
+
+### Result: CNN/DM fails condition 1, the opposite way from XSum
+
+| Jev `material_error` vs the majority label | Value | Limit | Pass? |
+|---|---:|---:|---|
+| False-fail rate (faithful called error) | 1.4% (10/698) | 20% | yes |
+| False-pass rate (error called clean) | **19.9%** (110/552) | 2% | **no** |
+| Uncertain share | 20.8% | | |
+| Kappa on confident decisions | 0.73 | | |
+| AUC of `p_material_error` | 0.90 | | |
+| Spearman with FRANK `Factuality` | 0.69 | | |
+
+Under the pre-registered rule, CNN/DM does not enter semantic scoring with these judges.
+
+**Secondary conditions (same rule outcome):**
+
+| Condition | False-fail | False-pass |
+|---|---:|---:|
+| First 512 tokens as source | 2.7% | 17.8% |
+| Reference blank | 1.1% | 20.1% |
+| Unanimous label (348 faithful) | 0.6% | 43.5% |
+| FRANK's own `Factuality == 1.0` as the label (post hoc) | 2.2% | 19.5% |
+| Second judge, 280-item sample (within-label rates) | 4.3% | 37.1% |
+| Jev on the same 280 items | 0.7% | 27.9% |
+
+- **Truncation is not the problem.** Unlike XSum, cutting the source to the 512 tokens NCM would read barely changes the result.
+- **The reference does not anchor the judge here.** Blanking it changes nothing.
+
+### Where the false passes come from (post hoc)
+
+**By system:** the false passes concentrate on the strongest systems. bart passes 62% of its error summaries and bert_sum 41%, against s2s at 2%. The better systems make subtler errors.
+
+**By error type:** among the error summaries, Jev's false-pass rate depends on what the annotators agreed was wrong. Agreement here means 2 or more annotators named the same category in a sentence.
+
+| Agreed error type (only this group) | Jev false-pass |
+|---|---:|
+| Semantic frame only: wrong entity, relation or circumstance | 7.3% (14/192) |
+| Discourse only: coreference or linking | 45% (35/77) |
+| Content verifiability only: out-of-article or grammar | 20% (15/74) |
+| An error, but no category with 2 votes | 28% (34/123) |
+
+Most false passes are discourse and grammar problems, or errors the annotators could not agree on. Our judge's question asks whether the source supports the summary, and these may fall outside it. The second judge agrees with Jev more than with the annotators.
+
+Even on plain factual errors (semantic frame only), though, Jev passes 7.3%, above the 2% gate.
+
+**Gold-reference side check (no human labels):** Jev calls 34% of the CNN/DM reference highlights clean, 17% error and 49% uncertain. This is much less severe than XSum, where most gold summaries were rejected, but CNN/DM highlights are not all supported by the article either.
+
+### Decision
+
+Under the pre-registered rule, CNN/DM does not go forward, so no CNN/DM fine-tune proposal follows from this check.
+
+The failure is the opposite of XSum's:
+- **XSum:** the judges rejected summaries humans found faithful.
+- **CNN/DM:** the judges are lenient on errors that humans flag.
+
+As a ranking signal the judge is good: AUC 0.90, against 0.78 on XSum, with kappa 0.73 against 0.26. As a pass/fail gate at the frozen thresholds it is not safe on CNN/DM.
+
+Two follow-ups would each need new approval:
+1. Add a judge question about coreference and discourse, and re-run this check as a new protocol version.
+2. Use CNN/DM only with a ranking-style use of the judge, never as a pass rate.
+
+Project API spend to date: $63.97 + $2.59 = **$66.56**.
+
 ## Semantic appendix: P1.4a pilot (inputs 0-24)
 
 **Status:** Stages 1-3 (calibration, pilot, second judge, owner review) are complete for XSum and WMT14 inputs 0-24, all 64 candidates each (3,200 items). The full 200-input WMT14 run (stage 4) is reported in [its own section](#semantic-evaluation-wmt14-full-stage-p14a-stage-4-inputs-0-199). Sudoku keeps its deterministic checker and is not part of this appendix.
