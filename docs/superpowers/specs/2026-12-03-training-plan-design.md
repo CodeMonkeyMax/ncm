@@ -225,6 +225,59 @@ The matched-compute question:
    - Training runs beside eval lanes only if the measured total stays within that envelope.
 8. T2: **deferred**; revisit after T1.
 
+## 6. Addendum (2026-12-04): T0a result, augmentation, and the next runs
+
+### 6.1 T0a result: fail by memorization
+
+T0a (run `t0a-v1`, 10k updates, no augmentation) finished on 2026-12-04 with no power stop.
+
+| Step | Train loss | Dev greedy exact (500) |
+|---:|---:|---:|
+| 2,500 | 0.58 | 52 (10.4%) |
+| 5,000 | 0.41 | 36 (7.2%) |
+| 7,500 | 0.35 | 31 (6.2%) |
+| 10,000 | 0.33 | 28 (5.6%) |
+| Released hard model, same dev set | – | 450 (90.0%) |
+
+- The test gate needs the released score minus 3 points, so T0a fails. The 2,000-puzzle test set was not run for T0a: the dev result already rules a pass out, and the test set stays untouched for T0a-aug.
+- **Cause: memorization, not a trainer bug.** Evidence:
+  - Under our loss, with no updates, the released model scores 0.25 on train and 0.25 on dev. T0a at 10k scores 0.28 on train and 1.11 on dev. Level-0 accuracy is 99.4% on train and 57% on dev.
+  - Fine-tuning the released model with our trainer at lr 1e-4 kept dev at 447-452/500 over 188 updates.
+  - An independent code review (Fable) found the training step consistent with upstream `generate()`. It found no defect that would explain the result.
+- T0a ran about 213 epochs over 48k fixed grids with no augmentation, which was our default (§3.2 "Augmentation: not stated; default none").
+
+### 6.2 Deviation: Sudoku symmetry augmentation (owner-approved 2026-12-04)
+
+- `ncm_trainer.py train --augment` draws a fresh symmetry per sample and applies the same symmetry to the puzzle and its solution:
+  - digit relabel of 1-9 (blank 0 stays fixed);
+  - row permutation within bands, and band permutation;
+  - column permutation within stacks, and stack permutation;
+  - transpose with probability 0.5.
+- Targets are encoded per micro-batch by the frozen tokenizer. Dev and test sets are never augmented.
+- Checks:
+  - unit tests confirm valid grids, clue/solution consistency, and token layout identical to `grid_tokens`;
+  - the released model's loss on augmented batches is 0.29, the same as on original batches;
+  - Fable's round-trip check passed 600/600.
+- Cost: about 8% throughput.
+
+### 6.3 Trainer fixes (no recipe change)
+
+- `torch.cuda.empty_cache()` after each dev eval. Eval doubled reserved memory to 8.6 GiB on the 10 GB card, and training then ran about 2.5× slower until the chunk ended.
+- Power guard fails closed: 20 consecutive failed `nvidia-smi` reads (about 10 s) count as a power stop.
+- Non-finite loss stops the chain (exit 6) without overwriting `last.pt`.
+- Not changed, to keep T0a-aug a one-variable comparison with T0a: the VQ input path still runs under bf16 autocast, and the corruption scheme is unchanged.
+
+### 6.4 Runs
+
+| Run | Data | Init | Recipe | Wall-clock estimate | Status |
+|---|---|---|---|---|---|
+| T1a-aug (`t1a-aug-v1`) | t1-c23to30-48k | Released | §3.3 T1a + `--augment` | about 9.5 h | Running since 2026-12-04 12:27 |
+| T0a-aug | t0-c30-48k | Scratch | T0a + `--augment` | about 19 h | Prepared; starts after T1a, on owner go-ahead |
+| T1b-aug | t1-c23to30-48k | Scratch | T0a-aug recipe | about 19 h | Only if T0a-aug passes (§3.3) |
+
+- Estimates use measured throughput: about 150 seq/s with augmentation and the 0.05 s duty sleep, about 6.8 s per 1,024-sequence update. They replace the 9 h central estimates in §3.2-3.3.
+- The pre-registered criteria in §3.2 and §3.3 are unchanged. T0a-aug is judged once on the 2,000 hard test puzzles, against released greedy on the same 2,000.
+
 ## Sources
 
 Tables 5 and 6 were read through a web-fetch tool, not from the PDF. A second, verbatim fetch of the Sudoku column gave the same values. The parameter counts match our local counts. Check the PDF once before configuring T0.

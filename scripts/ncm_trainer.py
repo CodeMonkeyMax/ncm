@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import pickle
 import sys
 import time
@@ -145,7 +146,7 @@ def cmd_parity(args) -> int:
 
 POWER_LIMIT_W = 260.0      # owner decision 7: stop if draw stays above this
 POWER_WINDOW_S = 10.0
-STOP_EXIT = {"stop_file": 0, "max_minutes": 0, "done": 0, "power": 5}
+STOP_EXIT = {"stop_file": 0, "max_minutes": 0, "done": 0, "power": 5, "nonfinite": 6}
 
 
 def grid_tokens(digits: str, puzzle: bool) -> list[int]:
@@ -219,6 +220,7 @@ class PowerWatch:
         import threading
         self.limit, self.window, self.log_path = limit_w, window_s, log_path
         self.tripped, self.peak, self._above_since = False, 0.0, None
+        self.read_failures, self.max_read_failures = 0, 20  # about 10 s of failed nvidia-smi reads
         self._stop = threading.Event()
         self._t = threading.Thread(target=self._run, daemon=True)
 
@@ -239,8 +241,13 @@ class PowerWatch:
                                      timeout=5).stdout.strip().splitlines()[0]
                 w, util, mem = (float(x) for x in out.split(","))
             except Exception:
+                # Fail closed: without power readings the UPS guard is blind, so stop the job.
+                self.read_failures += 1
+                if self.read_failures >= self.max_read_failures:
+                    self.tripped = True
                 self._stop.wait(0.5)
                 continue
+            self.read_failures = 0
             now = time.time()
             self.peak = max(self.peak, w)
             if log:
@@ -419,6 +426,9 @@ def cmd_train(args) -> int:
                 tot_acc += (logits.argmax(-1) == codes).float().mean().item() / accum
                 if args.duty_sleep > 0:  # power duty cycle (owner's UPS); .item() above already synced
                     time.sleep(args.duty_sleep)
+            if not math.isfinite(tot_loss):  # diverged: keep the last good last.pt, stop the chain
+                reason = "nonfinite"
+                break
             torch.nn.utils.clip_grad_norm_(net.parameters(), args.grad_clip)
             opt.step()
             step += 1
@@ -458,7 +468,8 @@ def cmd_train(args) -> int:
                 last_save = time.time()
     finally:
         power.close()
-        checkpoint()
+        if reason != "nonfinite":
+            checkpoint()
         end = {"event": "chunk_end", "reason": reason, "step": step, "power_peak_w": power.peak,
                "minutes": round((time.time() - started) / 60, 2)}
         log.write(json.dumps(end) + "\n")
@@ -476,6 +487,61 @@ def cmd_eval_released(args) -> int:
     prefix, sol = load_split(ROOT / ".local" / "artifacts" / "sudoku-train" / args.data / "dev.jsonl")
     ex, n = greedy_exact(net, tk, prefix, sol)
     print(json.dumps({"released_hard_dev_greedy_exact": ex, "n": n, "data": args.data}))
+    return 0
+
+
+def cmd_eval_test(args) -> int:
+    """Greedy exact on the released hard test boards (first --n), per puzzle, for one checkpoint.
+    --ckpt is 'released' or a .pt saved by this trainer. Writes --out (JSON with per-item results)."""
+    import torch
+    from models.next_concept import NextConceptTransformer
+    cfg, tk, net = load_released("sudoku/hard", args.device)
+    if args.ckpt != "released":
+        net = NextConceptTransformer(vqvae_local=tk.vqvae, config=cfg.model).to(args.device)
+        # Our own checkpoint (written by cmd_train), not untrusted input.
+        net.load_state_dict(torch.load(args.ckpt, map_location="cpu", weights_only=False)["model"])
+    puzzles, solutions = released_sudoku("hard")
+    n = min(args.n, len(puzzles))
+    P = net.prefix_len
+    prefix = torch.tensor([list(puzzles[i])[:P] for i in range(n)])
+    sol = torch.tensor([list(solutions[i]) for i in range(n)])
+    net.eval()
+    hits = []
+    with torch.no_grad():
+        for s in range(0, n, args.batch_size):
+            g = net.generate(None, prefix[s:s + args.batch_size].to(args.device),
+                             temperature=0.0, top_k=0, top_p=1.0)
+            _, zl = tk.vqvae.vq.idx_to_zhats(g, return_zlevels=True)
+            grid = tk.vqvae.decoder(zl[-1]).argmax(-1).cpu()
+            hits += (grid == sol[s:s + args.batch_size]).all(1).tolist()
+    out = {"ckpt": args.ckpt, "n": n, "exact": sum(hits), "rate": sum(hits) / n, "hits": hits}
+    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+    Path(args.out).write_text(json.dumps(out), encoding="utf-8")
+    print(json.dumps({k: out[k] for k in ("ckpt", "n", "exact", "rate")}))
+    return 0
+
+
+def t0_gate(ours: list[bool], ref: list[bool], reps: int = 10000, seed: int = 20261204) -> dict:
+    """Pre-registered T0 gate (plan §3.2): pass if ours >= ref - 3.0 points and the lower bound of the
+    paired 95% bootstrap interval of (ours - ref) is above -5.0 points."""
+    import random
+    assert len(ours) == len(ref)
+    n = len(ours)
+    diff = [int(a) - int(b) for a, b in zip(ours, ref)]
+    rng = random.Random(seed)
+    boots = sorted(sum(diff[rng.randrange(n)] for _ in range(n)) / n for _ in range(reps))
+    d = sum(diff) / n
+    lo, hi = boots[int(0.025 * reps)], boots[int(0.975 * reps) - 1]
+    return {"n": n, "ours": sum(ours) / n, "ref": sum(ref) / n, "diff_points": 100 * d,
+            "ci95_points": [100 * lo, 100 * hi], "pass": 100 * d >= -3.0 and 100 * lo > -5.0}
+
+
+def cmd_gate(args) -> int:
+    ours = json.loads(Path(args.ours).read_text(encoding="utf-8"))
+    ref = json.loads(Path(args.ref).read_text(encoding="utf-8"))
+    res = t0_gate(ours["hits"], ref["hits"])
+    res.update(ours_ckpt=ours["ckpt"], ref_ckpt=ref["ckpt"])
+    print(json.dumps(res, indent=1))
     return 0
 
 
@@ -513,10 +579,20 @@ def main(argv=None) -> int:
     pe = sub.add_parser("eval-released")
     pe.add_argument("--data", required=True)
     pe.add_argument("--device", default="cuda")
+    et = sub.add_parser("eval-test")
+    et.add_argument("--ckpt", required=True, help="'released' or a .pt from this trainer")
+    et.add_argument("--out", required=True)
+    et.add_argument("--n", type=int, default=2000)
+    et.add_argument("--batch-size", type=int, default=250)
+    et.add_argument("--device", default="cuda")
+    pg = sub.add_parser("gate")
+    pg.add_argument("--ours", required=True)
+    pg.add_argument("--ref", required=True)
     args = p.parse_args(argv)
     if args.cmd == "train":
         args.milestones_set = {int(x) for x in args.milestones.split(",") if x}
-    return {"parity": cmd_parity, "train": cmd_train, "eval-released": cmd_eval_released}[args.cmd](args)
+    return {"parity": cmd_parity, "train": cmd_train, "eval-released": cmd_eval_released,
+            "eval-test": cmd_eval_test, "gate": cmd_gate}[args.cmd](args)
 
 
 if __name__ == "__main__":

@@ -44,5 +44,46 @@ class AugmentTests(unittest.TestCase):
         self.assertGreater(len({tuple(s.reshape(-1).tolist()) for s in sol}), 60)
 
 
+class GateTests(unittest.TestCase):
+    def test_equal_models_pass(self):
+        r = T.t0_gate([True, False] * 1000, [True, False] * 1000)
+        self.assertTrue(r["pass"])
+        self.assertEqual(r["diff_points"], 0.0)
+
+    def test_much_worse_fails(self):
+        ref = [True] * 1700 + [False] * 300
+        ours = [True] * 1000 + [False] * 1000
+        self.assertFalse(T.t0_gate(ours, ref, reps=500)["pass"])
+
+    def test_two_points_worse_passes_three_fails(self):
+        ref = [True] * 1700 + [False] * 300
+        two = [False] * 40 + [True] * 1660 + [False] * 300   # -2.0 points
+        four = [False] * 80 + [True] * 1620 + [False] * 300  # -4.0 points
+        self.assertTrue(T.t0_gate(two, ref, reps=500)["pass"])
+        self.assertFalse(T.t0_gate(four, ref, reps=500)["pass"])
+
+
+class PowerWatchTests(unittest.TestCase):
+    def test_trips_when_readings_fail(self):
+        import subprocess
+        from unittest import mock
+        w = T.PowerWatch()
+        w.max_read_failures = 3
+        with mock.patch.object(subprocess, "run", side_effect=FileNotFoundError("nvidia-smi")):
+            w._stop.wait = lambda s: None  # no real sleeping
+            calls = {"n": 0}
+            real_is_set = w._stop.is_set
+
+            def stop_after_5():
+                calls["n"] += 1
+                return calls["n"] > 5 or real_is_set()
+            w._stop.is_set = stop_after_5
+            w._run()
+        self.assertTrue(w.tripped)
+
+    def test_nonfinite_exit_stops_chain(self):
+        self.assertNotEqual(T.STOP_EXIT["nonfinite"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()
