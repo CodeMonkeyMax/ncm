@@ -166,6 +166,52 @@ def load_split(path: Path):
     return prefix, sol
 
 
+def load_grids(path: Path):
+    """Raw 9x9 digit grids (0 = blank in puzzles), for on-the-fly augmentation."""
+    import torch
+    rows = [json.loads(line) for line in open(path, encoding="utf-8") if line.strip()]
+    puz = torch.tensor([[int(c) for c in r["puzzle"]] for r in rows], dtype=torch.long).view(-1, 9, 9)
+    sol = torch.tensor([[int(c) for c in r["solution"]] for r in rows], dtype=torch.long).view(-1, 9, 9)
+    return puz, sol
+
+
+def grids_to_tokens(grids, puzzle: bool):
+    """Batched grid_tokens: [B, 9, 9] -> [B, 91] (puzzle) or [B, 89] (solution)."""
+    import torch
+    B = grids.shape[0]
+    sep = torch.full((B, 9, 1), 10, dtype=grids.dtype, device=grids.device)
+    flat = torch.cat([grids, sep], dim=2).reshape(B, 90)[:, :89]
+    if not puzzle:
+        return flat
+    edge = torch.full((B, 1), 11, dtype=grids.dtype, device=grids.device)
+    return torch.cat([edge, flat, edge], dim=1)
+
+
+def _line_perm(B: int, device, gen=None):
+    """Per-sample validity-preserving permutation of 9 lines: bands, then lines within each band."""
+    import torch
+    band = torch.rand(B, 3, device=device, generator=gen).argsort(1)
+    within = torch.rand(B, 3, 3, device=device, generator=gen).argsort(2)
+    return (band[:, :, None] * 3 + within).reshape(B, 9)
+
+
+def augment_grids(puz, sol, gen=None):
+    """Same random Sudoku symmetry for each puzzle and its solution: digit relabel (blank 0 fixed),
+    row and column permutations within bands/stacks, band/stack permutations, and transpose (p=0.5)."""
+    import torch
+    B, dev = puz.shape[0], puz.device
+    digit = torch.cat([torch.zeros(B, 1, dtype=torch.long, device=dev),
+                       torch.rand(B, 9, device=dev, generator=gen).argsort(1) + 1], dim=1)  # [B, 10]
+    puz = digit.gather(1, puz.reshape(B, 81)).view(B, 9, 9)
+    sol = digit.gather(1, sol.reshape(B, 81)).view(B, 9, 9)
+    r = _line_perm(B, dev, gen)[:, :, None].expand(B, 9, 9)
+    puz, sol = puz.gather(1, r), sol.gather(1, r)
+    c = _line_perm(B, dev, gen)[:, None, :].expand(B, 9, 9)
+    puz, sol = puz.gather(2, c), sol.gather(2, c)
+    t = (torch.rand(B, device=dev, generator=gen) < 0.5)[:, None, None]
+    return torch.where(t, puz.transpose(1, 2), puz), torch.where(t, sol.transpose(1, 2), sol)
+
+
 class PowerWatch:
     """Polls nvidia-smi every 0.5 s; tripped if draw stays above the limit for the window."""
 
@@ -267,9 +313,15 @@ def cmd_train(args) -> int:
     dv_prefix, dv_sol = load_split(data_dir / "dev.jsonl")
     if args.train_limit:
         tr_prefix, tr_sol = tr_prefix[:args.train_limit], tr_sol[:args.train_limit]
-    with torch.no_grad():  # frozen tokenizer: encode targets once
-        tr_codes = torch.cat([tk.vqvae.encode(tr_sol[s:s + 2048].to(dev)).cpu()
-                              for s in range(0, len(tr_sol), 2048)])
+    if args.augment:  # targets change every draw: keep raw grids on GPU, encode per micro-batch
+        tr_puz, tr_sol9 = (g.to(dev) for g in load_grids(data_dir / "train.jsonl"))
+        if args.train_limit:
+            tr_puz, tr_sol9 = tr_puz[:args.train_limit], tr_sol9[:args.train_limit]
+        tr_codes = None
+    else:
+        with torch.no_grad():  # frozen tokenizer: encode targets once
+            tr_codes = torch.cat([tk.vqvae.encode(tr_sol[s:s + 2048].to(dev)).cpu()
+                                  for s in range(0, len(tr_sol), 2048)])
     N = len(tr_prefix)
     spec = {k: v for k, v in vars(args).items() if k not in ("func", "milestones_set")}
     spec.update(train_size=N, dev_size=len(dv_prefix), power_limit_w=POWER_LIMIT_W,
@@ -283,6 +335,8 @@ def cmd_train(args) -> int:
         net = released
     else:
         net = NextConceptTransformer(vqvae_local=tk.vqvae, config=cfg.model).to(dev)
+        del released
+    torch.cuda.empty_cache()  # drop the one-off target-encode workspace before training
     net.train()
     decay = [p for n, p in net.named_parameters() if p.requires_grad and p.dim() >= 2]
     no_decay = [p for n, p in net.named_parameters() if p.requires_grad and p.dim() < 2]
@@ -343,7 +397,14 @@ def cmd_train(args) -> int:
                     perm = torch.randperm(N, generator=torch.Generator().manual_seed(args.seed + epoch))
                 idx = perm[pos:pos + args.micro_batch]
                 pos += args.micro_batch
-                prefix, codes = tr_prefix[idx].to(dev), tr_codes[idx].to(dev)
+                if args.augment:
+                    ip = idx.to(dev)
+                    puz, sol = augment_grids(tr_puz[ip], tr_sol9[ip])
+                    prefix = grids_to_tokens(puz, puzzle=True)
+                    with torch.no_grad():
+                        codes = tk.vqvae.encode(grids_to_tokens(sol, puzzle=False))
+                else:
+                    prefix, codes = tr_prefix[idx].to(dev), tr_codes[idx].to(dev)
                 inp_codes = codes
                 if args.corrupt_hi > 0 or args.corrupt_lo > 0:
                     mask = torch.rand(codes.shape, device=dev) < rate_per_pos
@@ -376,6 +437,9 @@ def cmd_train(args) -> int:
                 checkpoint()
                 last_save = time.time()
                 ex, n = greedy_exact(net, tk, dv_prefix, dv_sol)
+                # Eval roughly doubles reserved CUDA memory (4.3 -> 8.6 GiB); on the 10 GB Windows card
+                # that pages to system RAM and slows training ~2.5x until the process ends.
+                torch.cuda.empty_cache()
                 rec = {"step": step, "dev_greedy_exact": ex, "dev_n": n}
                 log.write(json.dumps(rec) + "\n")
                 log.flush()
@@ -438,6 +502,8 @@ def main(argv=None) -> int:
     pt.add_argument("--corrupt-lo", type=float, default=0.25)
     pt.add_argument("--seed", type=int, default=42)
     pt.add_argument("--train-limit", type=int, default=0)
+    pt.add_argument("--augment", action="store_true",
+                    help="per-sample Sudoku symmetry augmentation (digits, rows/cols, bands/stacks, transpose)")
     pt.add_argument("--milestones", default="2500,5000,10000")
     pt.add_argument("--log-every", type=int, default=25)
     pt.add_argument("--save-minutes", type=float, default=15)
