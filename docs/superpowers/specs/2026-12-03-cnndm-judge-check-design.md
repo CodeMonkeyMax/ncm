@@ -53,6 +53,31 @@ From `human_annotations_sentence.json`:
 
 The faithful and erroneous counts depend only on human labels, so they are computed and committed before any judge call.
 
+### 4a. Labels as built (committed before any judge call)
+
+`python scripts/cnndm_human_eval.py build`, FRANK commit `80a88fb1`, file hashes pinned in the script.
+- **Size:** 1,250 CNN/DM summaries over 250 articles, with 3 annotators on every sentence. The FRANK split is 875 test and 375 validation.
+- **Primary (majority) label:** 698 faithful, 552 error.
+- **Sensitivity (unanimous) label:** 348 faithful.
+
+| System | Faithful | Error |
+|---|---:|---:|
+| bart | 198 | 52 |
+| bert_sum | 175 | 75 |
+| bus | 89 | 161 |
+| pgn | 182 | 68 |
+| s2s | 54 | 196 |
+
+**Cross-check with FRANK's `Factuality` field.** It disagrees with the primary label on 46 summaries (3.7%):
+- 40 have Factuality 1.0 but a majority-error sentence;
+- 6 go the other way.
+
+The flagged sentences mix error categories, so FRANK's score appears to need agreement on the category, not just on the presence of an error. That is an inference; FRANK's README does not state its rule. As fixed in §4, the primary rule stands.
+
+**Added after the build, before any judge call:** analysis also reports, post hoc, the confusion against `Factuality == 1.0`. It is not part of the §6 rule.
+
+**Second-judge sample:** 280 items, 28 in each system × label cell (seed `20261203`).
+
 ## 5. Measures
 
 **Primary:** Jev `material_error` against the primary human label, with the full article as source, at the frozen thresholds:
