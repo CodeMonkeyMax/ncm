@@ -225,7 +225,13 @@ def _parse(argv):
     p.add_argument("--task", choices=("xsum", "wmt14", "both"), default="both")
     p.add_argument("--allow-missing", action="store_true",
                    help="sample even if the Jev records miss expected pilot items")
-    return p.parse_args(argv)
+    p.add_argument("--sizes", default="50,25,25",
+                   help="per-task sample size for low_lexical_pass,other_pass,fail (default 50,25,25)")
+    args = p.parse_args(argv)
+    args.sizes = tuple(int(s) for s in args.sizes.split(","))
+    if len(args.sizes) != len(STRATA) or min(args.sizes) < 1:
+        p.error("--sizes needs three positive integers")
+    return args
 
 
 def _sha256(path: Path) -> str:
@@ -283,13 +289,13 @@ def main(argv=None) -> int:
         if missing and not args.allow_missing:
             return _fail(f"Jev records are missing expected pilot items (per task: {dict(missing)}); "
                          "finish the Jev pilot stage, or pass --allow-missing")
-        sample = select_audit(jev_records, lexical, high, low, args.seed)
+        sample = select_audit(jev_records, lexical, high, low, args.seed, sizes=args.sizes)
         out.mkdir(parents=True, exist_ok=True)
         tmp = sample_path.with_suffix(".jsonl.tmp")
         tmp.write_text("".join(json.dumps(r) + "\n" for r in sample), encoding="utf-8")
         tmp.replace(sample_path)
         populations = stratum_populations(jev_records, lexical, high, low)
-        write_json(summary_path, {"seed": args.seed, "sizes": [50, 25, 25],
+        write_json(summary_path, {"seed": args.seed, "sizes": list(args.sizes),
                                   "populations": populations, "sampled": len(sample),
                                   "jev_records": str(jev_path), "jev_records_sha256": jev_sha})
         print(f"wrote {len(sample)} rows to {sample_path}")

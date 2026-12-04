@@ -275,6 +275,90 @@ A single sample at T=2.1 is worse than greedy: 35.5% on x25 and 4.5% on ext23.
 - x25 drops 28 grids that could not be thinned to 25 clues with one solution; this may favour easier grids.
 - The Sudoku-extreme licence is not stated; we use it for evaluation only and do not redistribute it.
 
+## WMT de-en across years and a human check (P1.8)
+
+**Status:** Complete, 2026-12-03. Pre-registration: `docs/superpowers/specs/2026-12-03-wmt-years-design.md`. Same checkpoint, sampling settings (T=0.7, top_k 100, top_p 0.95, seed `20261112`), frozen semantic protocol and thresholds (0.8, 0.2) as WMT14 stage 4. Each year uses the first 200 de-en pairs of newstest2015-2019 (`scripts/prepare_wmt_extension.py`). Labels are the same as stage 4: **Jev-scored** and **judge-resolved**.
+
+### Lexical results
+
+| Year | Greedy BLEU | Greedy chrF | Oracle chrF K=1 | K=4 | K=16 | K=64 |
+|---|---:|---:|---:|---:|---:|---:|
+| 2014 (stage 4) | 18.67 | 46.18 | 43.86 | 51.31 | 56.21 | 59.87 |
+| 2015 | 23.11 | 51.85 | 47.5 | 53.8 | 58.0 | 61.2 |
+| 2016 | 28.83 | 54.32 | 52.3 | 58.5 | 63.8 | 67.0 |
+| 2017 | 25.10 | 51.93 | 49.6 | 56.1 | 60.1 | 64.2 |
+| 2018 | 28.18 | 54.79 | 50.5 | 58.5 | 63.4 | 66.8 |
+| 2019 | 25.87 | 50.95 | 47.7 | 55.6 | 61.2 | 64.8 |
+
+Oracle chrF is best-of-first-K sentence chrF. As on WMT14, a single sample at T=0.7 scores below greedy, and the oracle passes greedy by K=4 in every year.
+
+### Semantic pass-within-K
+
+Share of the 200 pools with at least one pass among the first K candidates. Intervals at K=64 are 95% input-level bootstrap (5,000 resamples, seed `20261112`).
+
+| Year | Curve | K=1 | K=4 | K=16 | K=64 |
+|---|---|---:|---:|---:|---:|
+| 2014 (stage 4) | Jev-scored | 0.035 | 0.125 | 0.250 | 0.390 (0.320-0.460) |
+| | judge-resolved | 0.135 | 0.310 | 0.515 | 0.605 (0.535-0.670) |
+| 2015 | Jev-scored | 0.045 | 0.110 | 0.220 | 0.300 (0.235-0.365) |
+| | judge-resolved | 0.100 | 0.185 | 0.350 | 0.510 (0.440-0.580) |
+| 2016 | Jev-scored | 0.065 | 0.120 | 0.220 | 0.315 (0.250-0.380) |
+| | judge-resolved | 0.140 | 0.245 | 0.390 | 0.505 (0.435-0.575) |
+| 2017 | Jev-scored | 0.070 | 0.165 | 0.330 | 0.440 (0.370-0.510) |
+| | judge-resolved | 0.160 | 0.345 | 0.490 | 0.630 (0.565-0.695) |
+| 2018 | Jev-scored | 0.060 | 0.125 | 0.215 | 0.330 (0.265-0.395) |
+| | judge-resolved | 0.115 | 0.240 | 0.355 | 0.490 (0.420-0.560) |
+| 2019 | Jev-scored | 0.050 | 0.110 | 0.200 | 0.295 (0.235-0.360) |
+| | judge-resolved | 0.085 | 0.230 | 0.340 | 0.480 (0.415-0.550) |
+| **2015-2019 pooled (n=1,000)** | Jev-scored | 0.058 | 0.126 | 0.237 | 0.336 (0.307-0.365) |
+| | judge-resolved | 0.120 | 0.249 | 0.385 | 0.523 (0.490-0.554) |
+
+**Second-judge rule.** For each year, the pre-registered rule compared the Jev-scored rate at K=64 with an upper bound that counts every pool with a pruned uncertain item as a pass (`scripts/wmt_years_bounds.py`). The gap was 42-47 points in every year, far above the 2-point threshold, so all five years went to the second judge. As in stage 4, it scored only Jev-uncertain items ranked before their pool's first confident Jev pass:
+
+| Year | Items sent | Pass | Fail | Uncertain | Errors |
+|---|---:|---:|---:|---:|---:|
+| 2015 | 1,299 | 225 | 1,031 | 43 | 0 |
+| 2016 | 1,196 | 389 | 784 | 23 | 0 |
+| 2017 | 1,529 | 443 | 1,041 | 45 | 0 |
+| 2018 | 1,159 | 240 | 856 | 63 | 0 |
+| 2019 | 1,042 | 247 | 778 | 17 | 0 |
+
+**Audit of confident Jev verdicts.** 20 confident verdicts per year (10 low-lexical passes, 5 other passes, 5 fails; seed `20261203`; `scripts/audit_sample.py --sizes 10,5,5`) went to the second judge. It disagreed on 1 of 100: a 2016 low-lexical pass that the second judge failed. Reweighted by stratum size, the disagreement rate is 0.07% for 2016 and 0% for the other years, with 0 errors and 0 uncertain. This is far below the 5% trigger, so there is no owner review.
+
+### Human check: judges versus WMT Direct Assessment
+
+400 de-en system outputs from the newstest2017-2019 DA data (RicardoRei/wmt-da-human-evaluation, Apache-2.0): news domain, at least 2 annotators, 100 per DA z-score quartile, seed `20261203` (`scripts/wmt_da_eval.py`, `runs/p14-wmt-da-v1/analysis.json`). These are MT system outputs, not NCM candidates.
+
+- Jev `p_equivalent` against DA z: Spearman 0.517, Kendall tau-b 0.365. AUC for the top versus the bottom DA quartile: 0.859.
+
+| DA quartile (mean z) | Jev pass rate (95% CI) | Jev uncertain | Second-judge pass rate (95% CI) |
+|---|---:|---:|---:|
+| Q1 (-1.06) | 0.10 (0.06-0.17) | 37 | 0.25 (0.18-0.34) |
+| Q2 (-0.11) | 0.17 (0.11-0.26) | 53 | 0.46 (0.37-0.56) |
+| Q3 (0.38) | 0.30 (0.22-0.40) | 51 | 0.58 (0.48-0.67) |
+| Q4 (0.85) | 0.61 (0.51-0.70) | 32 | 0.84 (0.76-0.90) |
+
+- Both judges' pass rates rise steadily with human quality. Where Jev was confident (226 of 400), the second judge agreed on 225.
+- Neither judge is a stand-in for DA. A quarter of the worst-rated quartile still passes the second judge, and 16% of the best-rated quartile fails it. DA rates overall adequacy on a continuous scale, while the judges ask a strict question: does the output keep the source meaning with no material error?
+
+### Findings
+
+- **WMT14 is not unusual.** The 2015-2019 lexical curves have the same shape, and the pooled judge-resolved rate at K=64 (0.52) is close to WMT14's 0.61. Only 2017 is not below it.
+- **Sampling helps semantically in every year.** Judge-resolved pass-within-K rises from about 0.12 at K=1 to 0.52 at K=64 (pooled). Jev alone finds about two thirds of these passes.
+- **The judges track human judgement.** The pass rates rise monotonically across the DA quartiles, so the pass-within-K curves measure real quality, not only judge preference.
+
+### Spend
+
+| Item | Judge | Cost (USD) |
+|---|---|---:|
+| Jev, 5 x 12,800 candidates | Jev | 1.85 |
+| Uncertain resolution, 2015-2019 | second | 42.14 |
+| DA check, 400 items | Jev + second | 2.38 |
+| Audit, 100 items | second | 0.51 |
+| **P1.8 total** | | **$46.88** |
+
+The owner approved a $60 cap for P1.8. The runner refused the first 2018/2019 attempt because each year's worst case was above its $14 cap; nothing was spent. The rerun capped each year so that the worst case still fitted in the $60 total. Project API spend to date: $17.09 + P1.8 = **$63.97**.
+
 ## XSum judges versus human labels (P1.4b)
 
 **Status:** Complete, 2026-12-03. Pre-registered in the [P1.4b design](../superpowers/specs/2026-12-03-xsum-human-labels-design.md) (commit `1cbd1ca`) before any judge call. Outputs: `runs/p14-xsum-human-v1/` (`analysis.json`, `posthoc-no-reference.json`).
