@@ -520,13 +520,14 @@ The owner asked for new questions or decision criteria, with a $15 cap.
 
 | Test split (875) | AUC | False-fail | False-pass | Uncertain |
 |---|---:|---:|---:|---:|
-| v1, frozen 0.2–0.8 | 0.90 | 1.4%* | 19.6% | 20.3% |
+| v1, frozen 0.2–0.8 | 0.90 | 1.2%* | 19.6% | 20.3% |
 | **v2, frozen thresholds** | **0.92** | **9.5%** (47/493, CI 7.2–12.4) | **0.3%** (1/382, CI 0.0–1.5) | **50.9%** |
 | v2, forced 0.5 cut (no abstaining) | 0.92 | 5.1% | 27.2% | 0% |
+| v2 at 0.3–0.7 (post hoc, not pre-registered) | 0.92 | 1.6% | 15.4% | 17.5% |
 | v2 on agreed items (481)† | 0.99 | 3.6% | 0.0% | 42.6% |
 | v2 on contested items (394) | 0.78 | 15.4% | 0.7% | 60.9% |
 
-\* v1 on the test split only; its whole-dataset figures are above.
+\* v1 on the test split only (test AUC 0.904); its whole-dataset figures are above.
 † Agreed: all three annotators found the summary faithful, or all three flagged the same sentence.
 
 **Reading, as pre-registered:**
@@ -536,7 +537,8 @@ The owner asked for new questions or decision criteria, with a $15 cap.
 **Why it plateaus.** On validation, one human annotator against two who agree has false-pass 15% and false-fail 23%.
 - Where the annotators agree, v2 is near-perfect: AUC 0.99, and 1.2% false-fail and 10% false-pass even at a forced cut.
 - Where they disagree, no judge can match the majority label reliably.
-- More question wording is unlikely to help much. Every variant tried on validation landed at a grouped-CV AUC of 0.90–0.92.
+- More question wording is unlikely to help much. Every logistic combiner tried on validation landed at a grouped-CV AUC of 0.90–0.92.
+- At about v1's level of abstention (0.3–0.7, post hoc), v2 cuts false-pass from 19.6% to 15.4%. Reaching 2% needs about half the items left uncertain.
 
 **By system:**
 - bart has the most uncertain items (73%) and the only false pass.
@@ -546,7 +548,8 @@ The owner asked for new questions or decision criteria, with a $15 cap.
 
 **What it enables (needs owner approval).** CNN/DM could enter semantic scoring as protocol v2 with an explicit three-way outcome: pass, fail, or uncertain.
 - About half the summaries would be uncertain.
-- They would be resolved by the second judge or a person, or reported as a separate share.
+- Uncertain items would go to a person or be reported as a separate share.
+- The second judge cannot fill this role on CNN/DM: its false-pass on the stratified sample was 37.1%.
 
 ## Semantic appendix: P1.4a pilot (inputs 0-24)
 
