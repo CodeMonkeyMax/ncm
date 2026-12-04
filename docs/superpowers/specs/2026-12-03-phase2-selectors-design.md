@@ -1,6 +1,12 @@
 # Phase 2: Reference-Free Selectors on Saved Pools — Design
 
-**Status:** Proposed, 2026-12-03. Not approved. No selector, GPU job or judge call has been run for Phase 2. This note is the "separate Phase 2 proposal" that the P1 → P2 gate in the [Phase 0/1 plan](../../implementation-phases-0-1.md) requires.
+**Status:** Proposed, revision 2, 2026-12-03 (evening). Not approved. No selector, GPU job or judge call has been run for Phase 2. This note is the "separate Phase 2 proposal" that the P1 → P2 gate in the [Phase 0/1 plan](../../implementation-phases-0-1.md) requires.
+
+**Revision 2 adds the P1.7 and P1.8 evidence** (see the [Phase 1 report](../../results/phase1-report.md)):
+- **Sudoku at 25 clues becomes the main exact task** (§2). It has the largest headroom in the project, with greedy at 43% and best of 64 at 86%. x25's test results are already known, so a new 25-clue test set is drawn (§4).
+- **WMT 2015-2019 become the replication set** (§5). They hold 1,000 inputs that no selector has seen. This replaces the old decision 4, which proposed to sample a second WMT14 replicate.
+- **The DA check now supports the judge guardrail.** Pass rates rise across human-score quartiles, from 10% to 61% for Jev and from 25% to 84% for the second judge.
+- **Training runs in parallel** (§6a). T1a's fine-tuned model is a second way to close the same 25-clue gap, so Phase 2 measures sampling plus selection against training.
 
 ## 1. Why now
 
@@ -13,6 +19,10 @@ Phase 1 shows that good candidates exist in the pools. It does not show that any
 | WMT14, corpus BLEU | 18.67 | 15.25 | — | P1.4 |
 | WMT14, Jev-scored pass-within-K | not scored | 0.035 | 0.39 | P1.4a |
 | WMT14, judge-resolved pass-within-K | not scored | 0.135 | 0.605 | P1.4a |
+| Sudoku at 25 clues (x25, 172 puzzles), exact | 43.0% | 35.5% | 85.5% (majority of 64: 72.1%) | P1.7 |
+| Sudoku at 23-27 clues (ext23), exact | 9.5% | 4.5% | 19.0% | P1.7 |
+| WMT 2015-2019 pooled (1,000 inputs), judge-resolved pass-within-K | not scored | 0.120 | 0.523 | P1.8 |
+| WMT 2015-2019, sentence chrF, best within 64 | greedy corpus chrF 51.0-54.8 | 47.5-52.3 | 61.2-67.0 | P1.8 |
 
 - A single sample is worse than greedy on both tasks. So a selector must beat **greedy**, not rank 0.
 - On Sudoku hard, a reference-free rule checker already picks a correct grid in 198/200 pools. This was a post-hoc check on test data.
@@ -25,7 +35,10 @@ Phase 1 shows that good candidates exist in the pools. It does not show that any
 | Task | In scope | Ground truth for scoring | What it can show | What it cannot show |
 |---|---|---|---|---|
 | **WMT14 de-en** (main task) | Yes | References (BLEU, chrF) and judge labels | Whether a selector that never sees the reference beats greedy on natural language | Factual truth; judge labels are estimates, never "verified" |
-| **Sudoku hard** (sanity task) | Yes | Exact checker (verified) | Whether consensus or likelihood picks correct answers or only popular ones | Anything about natural language. The rule checker is a near-ceiling result (198/200) that only exact tasks have |
+| **WMT 2015-2019 de-en** (replication) | Yes, test only | References and judge labels | Whether the frozen WMT14 selector win repeats on 1,000 new inputs | Anything tuned on them: no selector setting is chosen here |
+| **Sudoku 25 clues** (main exact task) | Yes | Exact checker (verified) | Whether consensus or likelihood closes a large gap (43% → 86%) without the checker. This is where sampling plus selection and training (T1a) compete | Natural language |
+| **Sudoku hard, 30 clues** (sanity task) | Yes | Exact checker (verified) | Whether consensus or likelihood picks correct answers or only popular ones | Anything about natural language. The rule checker is a near-ceiling result (198/200) that only exact tasks have |
+| Sudoku 23-27 clues (ext23) | Exploratory only | Exact checker | Behaviour far outside training (best of 64 is only 19%) | A selector effect: the headroom (about 10 points) is too small to test with 200 puzzles |
 | XSum | No | — | — | The judges failed P1.4b. Any XSum selector score would be uninterpretable |
 | Sudoku easy, medium | No | — | — | Greedy solves 99.0% and 97.5%. There is no headroom |
 
@@ -49,7 +62,13 @@ All selectors read only the source, the candidates and (where stated) model scor
 | S7 | Hybrid | WMT14: S2 restricted to the top-n by S5 (n tuned on dev). Sudoku: S6, then S2 | yes | yes | as parts |
 | O | Oracle@K | Best candidate by reference. Upper bound only, not a selector | yes | yes | existing |
 
-Every selector runs at K = 1, 4, 16 and 64 on the first K candidates of the saved nested pools: `p13-wmt14-test200-k64-v1` and `p16-sudoku-hard-test200-k64-v1`.
+Every selector runs at K = 1, 4, 16 and 64 on the first K candidates of the saved nested pools:
+- `p13-wmt14-test200-k64-v1` (WMT14 test) and `p16-sudoku-hard-test200-k64-v1` (30 clues);
+- `p18-wmt15-k64-v1` to `p18-wmt19-k64-v1` (replication, frozen selector only);
+- `p2-sudoku-c25-test200-k64-v1` (new 25-clue test pool, §4);
+- `p17-sudoku-x25-k64-v1` and `p17-sudoku-ext23-k64-v1`: exploratory only, because their pool statistics were already seen in P1.7.
+
+On Sudoku, every 25-clue puzzle also has exactly one solution, so the Sudoku limits above still hold. The 25-clue pools are more varied, with 38 distinct grids per x25 pool against 11.65 at 30 clues. So correlated wrong modes are a real risk there.
 
 ### 3.1 Likelihood is not stored
 
@@ -86,6 +105,15 @@ The second judge is not used as a selector. At about $0.0066 per item, 12,800 it
 - Freeze the selector code, settings and one primary selector per task, and commit them, before any test selection is scored.
 - Dev greedy on Sudoku hard is 94% against 84.5% on test. Dev may be easier, so dev tuning has limited value there.
 - The rule checker's 198/200 is already known on test. It is a sanity ceiling, not a result.
+
+**New 25-clue sets (revision 2).** x25's majority vote (72.1%) and oracle (85.5%) are already known, so x25 cannot be a clean test set. Instead:
+- **Test:** 200 new puzzles at exactly 25 clues, made with `scripts/make_sudoku_train.py` (new name and seed).
+- **Dev:** 50 more puzzles at 25 clues from the same generator, with a different seed.
+- **Exclusions:** both sets exclude the released grids and all P1.7 grids, as the training data does. They also exclude every grid in the T0 and T1 training sets, so that a T1a model can be scored on the same test.
+- **Pools:** K=64 at the frozen Sudoku-hard settings (T=2.1, top_p 0.95, seed `20261112`), plus greedy, with log-prob capture (§3.1).
+- **Shift from x25:** x25 thins the released grids, while these come from our generator. A puzzle-source shift is possible, so the report gives the released model's greedy on both.
+
+**WMT replication discipline.** The 2015-2019 pools are used only after the WMT14 primary selector and its settings are frozen and committed. Their reference-based Jev labels already exist. Second-judge labels are needed only for the frozen selector's K=64 picks that Jev left uncertain.
 
 **Leak guard.** The selector script never opens a references file. A test runs it with the references removed and checks that the output is identical.
 
@@ -130,7 +158,10 @@ The second judge is not used as a selector. At about $0.0066 per item, 12,800 it
 - **Sudoku sanity check:** S6 at K=64 must give 198/200. Any other count means a bug. Stop and investigate.
 - **S4 and S5 are included only if** their prerequisites pass: exact text match after re-run (§3.1) and the calibration gate (§3.2).
 - **Negative results** are reported in full, for example MBR choosing a popular wrong grid.
-- **Gate to Phase 3** (plan): a WMT14 win that repeats. Only one replicate exists, so a win counts as provisional until a second replicate confirms it (owner decision 4).
+- **Sudoku 25 clues, non-checker selector beats greedy** if the 95% CI of the exact rate (selector − greedy) on the new 25-clue test is above zero. Primary: one selector chosen on the 25-clue dev set by the same rule as Sudoku hard (default S2; switch only for at least 3 more dev puzzles at K=64).
+- **Sudoku 25 clues, matched-compute comparison** (reported, no win claimed): the primary selector at K=64 against T1a greedy (one sample) and T1a with the same selector at K=64, on the same 200 puzzles.
+- **WMT replication:** the frozen WMT14 primary selector, run once on the 2015-2019 pools (1,000 inputs). The win **repeats** if the 95% CI of corpus BLEU (selector − greedy), computed on each year and on the pooled 1,000 inputs, is above zero pooled and the point estimate is positive in at least 4 of 5 years. The sentence-chrF and Jev guardrails from the WMT14 rule also apply to the pooled set.
+- **Gate to Phase 3** (plan): a WMT14 win that repeats on the 2015-2019 replication.
 
 ## 6. Budget
 
@@ -144,7 +175,13 @@ The second judge is not used as a selector. At about $0.0066 per item, 12,800 it
 | Jev, blank reference: dev + test pools (S5) | about 3,200 + 12,025 unique | — | 0.47 (worst 0.61) |
 | Jev, reference-based: greedy outputs | 200 | — | 0.01 |
 | Second judge: Jev-uncertain greedy and K=64 picks | about 45 per set × 8 sets | — | about 2.4 (worst 4.0) |
-| **Total** | | **about 1.3 GPU-hours (cap 2)** | **about 2.9 (cap 5)** |
+| *Revision 2 additions* | | | |
+| New 25-clue test + dev pools with log-probs, plus greedy | 250 × 64 | about 35 min | — |
+| Log-prob re-run of the 2015-2019 WMT pools (only if S4 is the WMT14 primary) | 5 × 200 × 64 | about 2.5 h | — |
+| Jev, blank reference, on 2015-2019 (only if S5 or S7 is the primary) | about 60,000 unique | — | about 1.9 |
+| Jev, reference-based: greedy outputs of 2015-2019 | 1,000 | — | 0.03 |
+| Second judge: Jev-uncertain greedy and K=64 picks, 2015-2019 | about 45 per set × 10 sets | — | about 3.0 (worst 5.0) |
+| **Total** | | **about 1.9 GPU-hours, or 4.4 if S4 is primary (cap 5)** | **about 7.8 (cap 12)** |
 
 - Rates are from measured Phase 1 spend: Jev $0.37 / 12,025 items ≈ $0.00003 per item (the pilot measured $0.00004; the worst case uses $0.00004). Second judge ≈ $0.0066 per item.
 - GPU estimates scale from Phase 1: 27-30 min per 200 × 64 pool.
@@ -157,6 +194,13 @@ The second judge is not used as a selector. At about $0.0066 per item, 12,800 it
 - Every job must be killable at any moment. The sampler resumes from per-input chunk files, so a kill loses at most the input in progress.
 - The log-prob re-run starts only after a short smoke run (2 inputs) shows exact text match.
 
+### 6a. Sharing the GPU with training
+
+T0a (about 16 h) and then T1a (about 4.5 h) hold the GPU. Phase 2 work is ordered so that training is not interrupted:
+1. **CPU and API only, during training:** selector code and tests, the leak guard, S1, S2 and S3 on the saved pools, the blank-reference Jev calibration, and building the new 25-clue sets.
+2. **GPU, between training runs:** the new dev and test pools with log-probs. These are short (under 1 h each) and run one at a time, so power stays in the range the UPS has already handled.
+3. **Same 25-clue test for T1a:** T1a is scored on the new 25-clue test set as well, so §5's matched-compute comparison needs no extra data.
+
 ## 7. Open questions
 
 1. Is the concept log-prob a useful quality signal? Different concept sequences can decode to the same text, and the decode adds penalties.
@@ -168,9 +212,9 @@ The second judge is not used as a selector. At about $0.0066 per item, 12,800 it
 
 ## 8. Owner decisions needed
 
-1. Approve Phase 2 as scoped: WMT14 (main) and Sudoku hard (sanity), with XSum excluded.
-2. Approve the new dev pools (2 × 50 × 64) and the log-prob re-run of the test pools, under a 2 GPU-hour cap. Or approve dev pools only and drop S4.
-3. Approve a $5 API cap for the blank-reference Jev calibration, S5 scoring and second-judge evaluation.
-4. Approve a second WMT14 test replicate (replicate 1, about 30 min GPU) if the primary comparison wins. Or accept a provisional result.
+1. Approve Phase 2 as scoped: WMT14 (main), WMT 2015-2019 (replication), Sudoku 25 clues (main exact task, new test set), Sudoku hard (sanity). XSum stays excluded, and ext23 is exploratory only.
+2. Approve the new pools (WMT14 and Sudoku dev pools, a new 25-clue test and dev set) and the log-prob re-runs, under a 5 GPU-hour cap, scheduled around training (§6a). Or approve without log-probs and drop S4.
+3. Approve a $12 API cap for the blank-reference Jev calibration, S5 scoring and second-judge evaluation of selected outputs (WMT14 and 2015-2019).
+4. Accept the 2015-2019 pools as the WMT replication set, with the repeat rule in §5. This replaces the earlier proposal to sample a second WMT14 replicate.
 5. Confirm that the second judge is not used as a selector (about $85 for one test pool).
 6. Approve the primary metric (corpus BLEU) and the decision rules in §5 before any test selection is scored.
