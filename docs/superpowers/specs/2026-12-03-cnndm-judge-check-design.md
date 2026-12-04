@@ -147,6 +147,65 @@ python scripts/cnndm_human_eval.py second --cap-usd ...
 python scripts/cnndm_human_eval.py analyze
 ```
 
+## 11. Addendum (2026-12-03): Jev question redesign, frozen before test
+
+**Request.** The owner asked for new questions or criteria to get Jev confidently correct on FRANK, with a $15 API cap ("Fiddle with the questions… You have $15").
+
+**Method.**
+- Tuning used only FRANK's validation split (375 summaries, 75 articles).
+- The test split (875) is locked in `scripts/cnndm_jev_v2.py` and is scored once, after this addendum is committed.
+- The frozen protocol (`configs/phase1/semantic-protocol.json`) is unchanged. This is a candidate "protocol v2", and it needs separate approval before any use.
+- A second model (Fable) reviewed the question design. The advisor review caught two problems, both fixed:
+  - Cross-validation folds were split by summary. They are now grouped by article.
+  - Two criteria quoted validation sentences. v2c replaces them with invented examples.
+
+**Question sets tried (Jev `jev-1.14.0`, all Nouls).**
+
+| Set | Shape | Questions |
+|---|---|---|
+| v1 | one request per summary | frozen `material_error` |
+| v2a | one request per summary, questions per sentence (sentence quoted) | supported, reference_clear, reference_correct, complete, link_supported |
+| v2b | one request per sentence; state `{source, prior, sentence}`; yes = error | fragment, unattributed_speech, wrong_entity, unsupported_detail, wrong_predicate, wrong_link, wrong_time, wrong_place, wrong_number, plus one dangling-pronoun question per pronoun |
+| v2c | v2b without unattributed_speech and the pronoun questions, and with invented criteria examples | the other eight |
+
+Code adds the remaining signals: `verbatim` (the sentence appears word for word in the article), the sentence count, and fragment heuristics.
+
+**Combiner.** An L2 logistic regression (penalty 10) over summary-level features: the maximum over sentences for each question. Features were chosen by forward selection on grouped 5-fold cross-validation AUC.
+
+**Validation results (out-of-fold, grouped by article).**
+
+| | AUC | FF / FP / uncertain at 0.2–0.8 | at a forced 0.5 cut |
+|---|---:|---|---|
+| v1 alone | 0.891 | 2.0% / 20.6% / 21.9% | n/a |
+| v2a, max of supported + complete | 0.878 | 6.8% / 10.6% / 27.2% | n/a |
+| frozen combiner (below) | 0.915 | 2.9% / 7.1% / 35.7% | 8.8% / 21.8% / 0% |
+
+At the frozen thresholds, the combiner scored 14.6% / 0.6% / 46.7%.
+
+**Human ceiling (validation, no model).** One annotator was compared with the other two wherever those two agree on the summary. That annotator gets false-pass 15.0% and false-fail 22.7%. A 2% false-pass rate on majority labels is stricter than one human achieves, so it can only be met by abstaining on many items.
+
+**Frozen (`configs/phase1/cnndm-jev-v2-model.json`, fitted on all of validation).**
+- **Features:**
+  - `v1_material_error`;
+  - `n_sentences`;
+  - the v2a maxima `complete` and `supported` (risk = 1 − p);
+  - the v2c maxima `wrong_place` and `verbatim`.
+- **Thresholds:**
+  - `lo = 0.0837`: the largest value whose bootstrap 95th-percentile false-pass on validation is at most 2%.
+  - `hi = 0.3925`: the smallest value whose validation false-fail is at most 15%.
+  - Clean if the prediction is at most `lo`, error if it is at least `hi`, otherwise uncertain.
+
+**Pre-registered test reading (one run).**
+1. **Gate (unchanged from §6):** false-pass ≤ 2% and false-fail ≤ 20% at the frozen thresholds.
+2. **"Confident":** the gate holds and the uncertain share is ≤ 20.8%, v1's level. Validation predicts this fails, at about 47% uncertain.
+3. **Also reported:**
+   - AUC;
+   - the forced 0.5 cut;
+   - each system;
+   - "agreed" items (unanimously faithful, or with a sentence that all three annotators flagged) and "contested" items. On validation, agreed items scored AUC 0.98, while contested items were close to chance at the forced cut.
+
+**Spend before test:** $0.26 of the $15 cap.
+
 ## 10. Owner decisions needed
 
 1. Approve this check as scoped, with the §6 decision rule.
